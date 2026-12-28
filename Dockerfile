@@ -1,36 +1,36 @@
-# Start with a base image containing Go runtime
+# Stage 1: Build Vue 3 + Tailwind frontend into app/webui/dist
+FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend
+
+WORKDIR /src/web/frontend
+COPY web/frontend/package.json web/frontend/package-lock.json ./
+RUN npm ci
+COPY web/frontend/ ./
+RUN npm run build
+
+# Stage 2: Build statically-linked Go binary with embedded SPA
 FROM --platform=$BUILDPLATFORM golang:1.27.5 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
 
-# Set the working directory inside the container
 WORKDIR /app
 
-# Copy the go mod and sum files
 COPY go.mod go.sum ./
-
-# Download dependencies
 ENV GOPROXY=https://goproxy.cn,direct
 RUN go mod download
 
-# Copy the rest of the application's source code
 COPY . .
+COPY --from=frontend /src/app/webui/dist ./app/webui/dist
 
-# Build the Go app ensuring that the binary is statically linked
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /app/chat2api ./cmd
 
-# Now use a smaller image to run the app
+# Stage 3: Minimal runtime image
 FROM alpine:latest
 
-# Set the working directory in the new container
-WORKDIR /app
+RUN apk add --no-cache ca-certificates tzdata
 
-# Copy the statically-linked binary into the new container
+WORKDIR /app
 COPY --from=builder /app/chat2api /app/chat2api
 
-# This container exposes port 3040 to the outside world
 EXPOSE 3040
-
-# Run the binary.
 CMD [ "/app/chat2api" ]

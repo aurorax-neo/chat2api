@@ -4,6 +4,7 @@ import (
 	"chat2api/app/conf"
 	"chat2api/app/middleware"
 	"chat2api/app/service"
+	"chat2api/app/webui"
 	"chat2api/pkg/logx"
 	"context"
 	"errors"
@@ -266,6 +267,9 @@ func NewEngine() *gin.Engine {
 		v1Router.POST("/chat/completions", service.Completions)
 		v1Router.POST("/responses", service.Responses)
 	}
+
+	// 挂载嵌入式 Vue 3 前端 SPA（同时保持 /api/* 与 /v1/* 的 JSON 404）
+	webui.RegisterSPA(engine)
 
 	return engine
 }
