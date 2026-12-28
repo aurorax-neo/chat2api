@@ -3,8 +3,8 @@
     <AppSidebar />
     <div class="flex min-w-0 flex-1 flex-col">
       <AppHeader />
-      <main class="flex-1 p-4 lg:p-6">
-        <div class="mx-auto max-w-7xl">
+      <main class="flex-1 px-4 py-5 lg:px-6 lg:py-6 xl:px-8">
+        <div class="mx-auto w-full max-w-[1920px]">
           <RouterView />
         </div>
       </main>

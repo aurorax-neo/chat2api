@@ -1,22 +1,21 @@
 <template>
   <div class="space-y-5">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-bold text-gray-900 dark:text-white">渠道巡检、内容审核与审计日志</h1>
-        <p class="mt-0.5 text-sm text-gray-500 dark:text-dark-400">运维监控、请求侧敏感词审核与管理员写操作留痕</p>
-      </div>
-      <div class="inline-flex rounded-xl bg-gray-100 p-1 text-xs dark:bg-dark-800">
-        <button
-          v-for="t in tabs"
-          :key="t.key"
-          type="button"
-          class="rounded-lg px-3 py-1.5 font-medium"
-          :class="tab === t.key ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-700 dark:text-primary-300' : 'text-gray-500'"
-          @click="tab = t.key"
-        >
-          {{ t.label }}
-        </button>
-      </div>
+    <div>
+      <h1 class="text-xl font-bold text-gray-900 dark:text-white">渠道巡检、内容审核与审计日志</h1>
+      <p class="mt-0.5 text-sm text-gray-500 dark:text-dark-400">运维监控、请求侧敏感词审核与管理员写操作留痕</p>
+    </div>
+
+    <div class="page-tab-bar">
+      <button
+        v-for="t in tabs"
+        :key="t.key"
+        type="button"
+        class="page-tab"
+        :class="{ 'page-tab-active': tab === t.key }"
+        @click="tab = t.key"
+      >
+        {{ t.label }}
+      </button>
     </div>
 
     <!-- Monitors -->

@@ -1,28 +1,27 @@
 <template>
   <div class="space-y-5">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-bold text-gray-900 dark:text-white">兑换码与注册优惠码</h1>
-        <p class="mt-0.5 text-sm text-gray-500 dark:text-dark-400">批量生成余额、并发、订阅与注册邀请码，以及注册赠送优惠码</p>
-      </div>
-      <div class="inline-flex rounded-xl bg-gray-100 p-1 text-xs dark:bg-dark-800">
-        <button
-          type="button"
-          class="rounded-lg px-3 py-1.5 font-medium"
-          :class="tab === 'redeem' ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-700 dark:text-primary-300' : 'text-gray-500'"
-          @click="tab = 'redeem'"
-        >
-          兑换码 / 邀请码
-        </button>
-        <button
-          type="button"
-          class="rounded-lg px-3 py-1.5 font-medium"
-          :class="tab === 'promo' ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-700 dark:text-primary-300' : 'text-gray-500'"
-          @click="tab = 'promo'"
-        >
-          注册优惠码
-        </button>
-      </div>
+    <div>
+      <h1 class="text-xl font-bold text-gray-900 dark:text-white">兑换码与注册优惠码</h1>
+      <p class="mt-0.5 text-sm text-gray-500 dark:text-dark-400">批量生成余额、并发、订阅与注册邀请码，以及注册赠送优惠码</p>
+    </div>
+
+    <div class="page-tab-bar">
+      <button
+        type="button"
+        class="page-tab"
+        :class="{ 'page-tab-active': tab === 'redeem' }"
+        @click="tab = 'redeem'"
+      >
+        兑换码 / 邀请码
+      </button>
+      <button
+        type="button"
+        class="page-tab"
+        :class="{ 'page-tab-active': tab === 'promo' }"
+        @click="tab = 'promo'"
+      >
+        注册优惠码
+      </button>
     </div>
 
     <!-- Redeem Codes Tab -->

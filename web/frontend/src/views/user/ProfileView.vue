@@ -1,7 +1,7 @@
 <template>
-  <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+  <div class="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
     <!-- Profile -->
-    <div class="card p-6">
+    <div class="card flex flex-col justify-between p-6">
       <h2 class="text-base font-semibold text-gray-900 dark:text-white">基本信息</h2>
       <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">查看您的账户状态并更新昵称</p>
 
@@ -28,14 +28,16 @@
             </div>
           </div>
         </div>
-        <button type="submit" class="btn-primary btn-sm" :disabled="savingProfile">
-          {{ savingProfile ? '保存中...' : '保存资料' }}
-        </button>
+        <div class="flex justify-end pt-1">
+          <button type="submit" class="btn-primary btn-sm" :disabled="savingProfile">
+            {{ savingProfile ? '保存中...' : '保存资料' }}
+          </button>
+        </div>
       </form>
     </div>
 
     <!-- Change password -->
-    <div class="card p-6">
+    <div class="card flex flex-col justify-between p-6">
       <h2 class="text-base font-semibold text-gray-900 dark:text-white">修改密码</h2>
       <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">修改成功后将立即吊销所有旧会话，需要重新登录</p>
 
@@ -52,9 +54,11 @@
           <label class="input-label">确认新密码</label>
           <input v-model="passForm.confirm" type="password" required minlength="6" class="input" />
         </div>
-        <button type="submit" class="btn-primary btn-sm" :disabled="savingPass">
-          {{ savingPass ? '提交中...' : '更新密码' }}
-        </button>
+        <div class="flex justify-end pt-1">
+          <button type="submit" class="btn-primary btn-sm" :disabled="savingPass">
+            {{ savingPass ? '提交中...' : '更新密码' }}
+          </button>
+        </div>
       </form>
     </div>
   </div>
