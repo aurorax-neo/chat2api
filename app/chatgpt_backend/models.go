@@ -1,0 +1,113 @@
+package chatgpt_backend
+
+import (
+	"chat2api/app/common"
+	"chat2api/app/conf"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/aurorax-neo/tls_client_httpi"
+	"github.com/aurorax-neo/tls_client_httpi/tls_client"
+)
+
+// UpstreamModel 是 chatgpt.com /backend-api/models 返回的网页模型条目（只保留常用字段）。
+type UpstreamModel struct {
+	Slug                       string              `json:"slug"`
+	Title                      string              `json:"title"`
+	Description                string              `json:"description"`
+	MaxTokens                  int                 `json:"max_tokens"`
+	ReasoningType              string              `json:"reasoning_type"`
+	ConfigurableThinkingEffort bool                `json:"configurable_thinking_effort"`
+	ThinkingEfforts            []ThinkingEffortDef `json:"thinking_efforts"`
+	Tags                       []string            `json:"tags"`
+	IsWorkModeModel            bool                `json:"is_work_mode_model"`
+	EnableInfer                bool                `json:"enable_infer"`
+}
+
+type ThinkingEffortDef struct {
+	ThinkingEffort string `json:"thinking_effort"`
+	ShortLabel     string `json:"short_label"`
+	Description    string `json:"description"`
+}
+
+// FetchUpstreamModels 使用账号池中的 access token 请求 /backend-api/models（无需 sentinel 流程）。
+func FetchUpstreamModels() ([]UpstreamModel, error) {
+	token, err := resolvePoolToken(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if token == nil || strings.TrimSpace(token.Token) == "" {
+		return nil, fmt.Errorf("access token pool is empty")
+	}
+	appConf := conf.GetApp()
+	baseURL := strings.TrimRight(strings.TrimSpace(appConf.ChatGPTBaseUrl), "/")
+	if baseURL == "" {
+		baseURL = "https://chatgpt.com"
+	}
+	proxy := strings.TrimSpace(token.Proxy)
+	if proxy == "" {
+		proxy = strings.TrimSpace(appConf.Proxy)
+	}
+	httpClient := tls_client.NewClient(tls_client.NewClientOptions(30, common.GetClientProfile()))
+	if httpClient == nil {
+		return nil, fmt.Errorf("http client is nil")
+	}
+	if proxy != "" {
+		if err := httpClient.SetProxy(proxy); err != nil {
+			return nil, err
+		}
+	}
+	authHeader := token.Token
+	if !strings.HasPrefix(authHeader, "Bearer ") {
+		authHeader = "Bearer " + authHeader
+	}
+	deviceID, sessionID := resolveIdentity(authHeader)
+	c := &Client{
+		HTTP:      httpClient,
+		Auth:      &chatRequirements{},
+		BaseURL:   baseURL,
+		UserAgent: common.GetUa(),
+		DeviceID:  deviceID,
+		SessionID: sessionID,
+		AccAuth:   authHeader,
+	}
+	applyAccountMeta(c, token)
+
+	path := "/backend-api/models"
+	query := url.Values{}
+	query.Set("iim", "false")
+	query.Set("include_icons", "false")
+	query.Set("is_gizmo", "false")
+	targetURL := baseURL + path + "?" + query.Encode()
+	headers, cookies := c.Headers(targetURL)
+	headers.Set("accept", "application/json")
+	headers.Set("x-openai-target-path", path)
+	headers.Set("x-openai-target-route", path)
+	resp, err := c.HTTP.Request(tls_client_httpi.GET, targetURL, headers, cookies, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch models failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch models failed: status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body))[:min(len(strings.TrimSpace(string(body))), 300)])
+	}
+	var result struct {
+		Models []UpstreamModel `json:"models"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, err
+	}
+	if result.Models == nil {
+		return nil, fmt.Errorf("invalid models response")
+	}
+	return result.Models, nil
+}

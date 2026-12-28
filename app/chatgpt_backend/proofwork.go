@@ -47,19 +47,33 @@ func ParseResources(html string) Resources {
 			}
 		}
 	}
-	if m := dataBuildRE.FindStringSubmatch(html); len(m) > 1 && m[1] != "" {
+	if m := dataBuildRE.FindStringSubmatch(html); len(m) > 1 && validBuildID(m[1]) {
 		resources.DataBuild = m[1]
 	}
 	// fallback: try data-build attribute patterns already covered
 	if resources.DataBuild == "" {
 		if idx := strings.Index(html, `data-build="`); idx >= 0 {
 			rest := html[idx+len(`data-build="`):]
-			if end := strings.Index(rest, `"`); end > 0 {
+			if end := strings.Index(rest, `"`); end > 0 && validBuildID(rest[:end]) {
 				resources.DataBuild = rest[:end]
 			}
 		}
 	}
 	return resources
+}
+
+// validBuildID 只接受桌面端 40 位 hex data-build（unauth-mweb 页面的 "prod-..." 值不用于指纹）。
+func validBuildID(value string) bool {
+	value = strings.TrimSpace(value)
+	if len(value) != 40 {
+		return false
+	}
+	for _, ch := range value {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func CalcProofToken(seed string, difficulty string, userAgent string, deviceID string, resources ...Resources) string {
@@ -126,24 +140,30 @@ func buildFingerprintConfig(userAgent, deviceID string, resources Resources, rng
 		buildID = browserfp.DefaultBuildID
 	}
 
+	timezone := strings.TrimSpace(fp.Timezone)
+	if timezone == "" {
+		timezone = "Asia/Shanghai"
+	}
+	platform := strings.TrimSpace(fp.Platform)
+	if platform == "" {
+		platform = "Win32"
+	}
 	opts := fingerprint.Options{
 		UserAgent:           ua,
-		Languages:           []string{"en-US", "en"},
-		Platform:            "Win32",
+		Languages:           strings.Split(browserfp.LanguageJoin(fp.Language), ","),
+		Platform:            platform,
 		ScreenWidth:         fp.ScreenWidth,
 		ScreenHeight:        fp.ScreenHeight,
 		HardwareConcurrency: fp.HardwareConcurrency,
 		JSHeapSizeLimit:     fp.JSHeapSizeLimit,
 		BuildID:             buildID,
-		Timezone:            "America/Los_Angeles",
+		Timezone:            timezone,
 		PageOpenedSeconds:   float64(8 + rng.Intn(20)),
 		Rand:                rng,
 	}
-	// 若页面资源里有 script，优先覆盖 ScriptURLs 随机池的 [5]
+	// 若页面资源里有可用绝对 URL script，优先使用；否则沿用 browserfp 随机池。
 	config := fingerprint.Build25(opts)
-	if len(resources.ScriptSources) > 0 {
-		scripts := append([]string{}, resources.ScriptSources...)
-		scripts = append(scripts, sentinelSDKScript)
+	if scripts := absoluteScriptSources(resources.ScriptSources); len(scripts) > 0 {
 		config[5] = scripts[rng.Intn(len(scripts))]
 	}
 
@@ -192,4 +212,16 @@ func fnv1aHash(text string) string {
 
 func imul32(a, b uint32) uint32 {
 	return uint32(int32(a) * int32(b))
+}
+
+// absoluteScriptSources 过滤出完整的 https script 地址（首页 HTML 里的相对路径不用于指纹）。
+func absoluteScriptSources(sources []string) []string {
+	out := make([]string, 0, len(sources))
+	for _, src := range sources {
+		src = strings.TrimSpace(src)
+		if strings.HasPrefix(src, "https://") || strings.HasPrefix(src, "http://") {
+			out = append(out, src)
+		}
+	}
+	return out
 }

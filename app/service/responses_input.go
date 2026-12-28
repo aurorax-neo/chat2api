@@ -23,20 +23,92 @@ func completionMessagesFromResponseInput(input interface{}) []completions.ApiMes
 		}
 		return []completions.ApiMessage{{Role: "user", Content: strings.TrimSpace(v)}}
 	case map[string]interface{}:
-		return []completions.ApiMessage{{Role: responseStringValue(v["role"], "user"), Content: responseMessageContent(v)}}
+		if msg, ok := apiMessageFromResponseItem(v); ok {
+			return []completions.ApiMessage{msg}
+		}
+		return nil
 	case []interface{}:
 		messages := make([]completions.ApiMessage, 0, len(v))
 		for _, item := range v {
 			if part, ok := item.(map[string]interface{}); ok {
-				content := responseMessageContent(part)
-				if responseContentHasValue(content) {
-					messages = append(messages, completions.ApiMessage{Role: responseStringValue(part["role"], "user"), Content: content})
+				if msg, ok := apiMessageFromResponseItem(part); ok {
+					messages = append(messages, msg)
 				}
 			}
 		}
 		return messages
 	default:
 		return nil
+	}
+}
+
+// apiMessageFromResponseItem 把 Responses API 的 input item 转为 Chat Completions 消息。
+// 支持普通消息、function_call（assistant tool_calls）和 function_call_output（role=tool）。
+func apiMessageFromResponseItem(item map[string]interface{}) (completions.ApiMessage, bool) {
+	itemType := strings.TrimSpace(responseStringValue(item["type"], ""))
+	switch itemType {
+	case "function_call":
+		name := strings.TrimSpace(responseStringValue(item["name"], ""))
+		if name == "" {
+			return completions.ApiMessage{}, false
+		}
+		callID := strings.TrimSpace(responseStringValue(item["call_id"], responseStringValue(item["id"], "")))
+		arguments := responseStringValue(item["arguments"], "")
+		return completions.ApiMessage{
+			Role: "assistant",
+			ToolCalls: []completions.ToolCall{{
+				ID:   callID,
+				Type: "function",
+				Function: completions.ToolCallFunction{
+					Name:      name,
+					Arguments: arguments,
+				},
+			}},
+		}, true
+	case "function_call_output":
+		callID := strings.TrimSpace(responseStringValue(item["call_id"], ""))
+		if callID == "" {
+			return completions.ApiMessage{}, false
+		}
+		output := ""
+		if value, ok := item["output"]; ok {
+			output = responseItemOutputText(value)
+		}
+		return completions.ApiMessage{
+			Role:       "tool",
+			Name:       strings.TrimSpace(responseStringValue(item["name"], "")),
+			ToolCallID: callID,
+			Content:    output,
+		}, true
+	case "reasoning", "compaction", "compaction_trigger", "context_compaction", "web_search_call", "local_shell_call", "local_shell_call_output":
+		return completions.ApiMessage{}, false
+	}
+	if itemType != "" && itemType != "message" {
+		return completions.ApiMessage{}, false
+	}
+	role := responseStringValue(item["role"], "user")
+	if strings.TrimSpace(role) == "" {
+		role = "user"
+	}
+	content := responseMessageContent(item)
+	if !responseContentHasValue(content) {
+		return completions.ApiMessage{}, false
+	}
+	return completions.ApiMessage{Role: role, Content: content}, true
+}
+
+func responseItemOutputText(value interface{}) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	default:
+		data, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		return string(data)
 	}
 }
 
@@ -167,4 +239,38 @@ func responseStringValue(value interface{}, fallback string) string {
 		return s
 	}
 	return fallback
+}
+
+// applyResponseCallNames 给缺少 name 的 tool 消息（来自 function_call_output）补上工具名。
+func applyResponseCallNames(messages []completions.ApiMessage, callNames map[string]string) {
+	if len(callNames) == 0 {
+		return
+	}
+	for i := range messages {
+		if strings.TrimSpace(messages[i].Role) != "tool" {
+			continue
+		}
+		if strings.TrimSpace(messages[i].Name) != "" {
+			continue
+		}
+		if name := callNames[strings.TrimSpace(messages[i].ToolCallID)]; name != "" {
+			messages[i].Name = name
+		}
+	}
+}
+
+// toolCallNames 从 ToolCall 列表提取 call_id → name 映射。
+func toolCallNames(calls []completions.ToolCall) map[string]string {
+	if len(calls) == 0 {
+		return nil
+	}
+	names := make(map[string]string, len(calls))
+	for _, call := range calls {
+		id := strings.TrimSpace(call.ID)
+		name := strings.TrimSpace(call.Function.Name)
+		if id != "" && name != "" {
+			names[id] = name
+		}
+	}
+	return names
 }

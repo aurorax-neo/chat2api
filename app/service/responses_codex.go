@@ -140,7 +140,7 @@ func sendCodexResponsesRequest(c *gin.Context, payload codexResponsesPayload) (*
 	if err != nil {
 		return nil, "", err
 	}
-	backend, err := chatgpt_backend.New(c.Request.Header.Get("Authorization"), chatgpt_backend.Retry())
+	backend, err := chatgpt_backend.NewWithContext(c.Request.Context(), c.Request.Header.Get("Authorization"), chatgpt_backend.Retry())
 	if err != nil {
 		return nil, "", err
 	}

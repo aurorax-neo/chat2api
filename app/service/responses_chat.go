@@ -22,8 +22,7 @@ func runResponsesTextChat(c *gin.Context, apiReq *completions.ApiReq, streamResp
 		if completions.HasTools(apiReq) {
 			return streamResponsesFunctionCallingEvents(c, apiReq, resp)
 		}
-		_, err = streamResponsesTextEvents(c, apiReq.Model, resp)
-		return nil, err
+		return streamResponsesTextEvents(c, apiReq, resp)
 	}
 	return runChatCompletionConversation(c, apiReq, chatReq)
 }

@@ -20,7 +20,7 @@ import (
 )
 
 func sendChatRequest(c *gin.Context, chatReq *chat.Request) (*http.Response, *chatgpt_backend.Client, error) {
-	backend, err := chatgpt_backend.New(c.Request.Header.Get("Authorization"), chatgpt_backend.Retry())
+	backend, err := chatgpt_backend.NewWithContext(c.Request.Context(), c.Request.Header.Get("Authorization"), chatgpt_backend.Retry())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -45,6 +45,7 @@ func sendChatRequestWithBackend(backend *chatgpt_backend.Client, chatReq *chat.R
 	if shouldUseFConversation(backend) {
 		upstreamURL = backend.BaseURL + "/backend-api/f/conversation"
 		applyFConversationPayloadDefaults(backend, chatReq)
+		conversationInit(backend)
 		var prepareErr error
 		conduitToken, prepareErr = prepareFConversation(backend, chatReq, turnTraceID)
 		if prepareErr != nil {
@@ -59,10 +60,13 @@ func sendChatRequestWithBackend(backend *chatgpt_backend.Client, chatReq *chat.R
 	headers.Set("accept", "text/event-stream")
 	headers.Set("content-type", "application/json")
 	if shouldUseFConversation(backend) {
-		headers.Set("oai-echo-logs", "0,943,1,65876,0,68124,1,68930")
-		headers.Set("oai-telemetry", "[1,null]")
+		// 2026-12 抓包: oai-echo-logs 为空串；不再发送 oai-telemetry。
+		headers.Set("oai-echo-logs", "")
+		applyConversationTurnHeaders(headers)
+		applyConversationSentinelHeaders(headers, backend, turnTraceID)
+	} else {
+		applySentinelHeaders(headers, backend, turnTraceID)
 	}
-	applySentinelHeaders(headers, backend, turnTraceID)
 	if conduitToken != "" {
 		headers.Set("x-conduit-token", conduitToken)
 	}
@@ -110,14 +114,19 @@ func applyClientContextualInfo(backend *chatgpt_backend.Client, chatReq *chat.Re
 		return
 	}
 	info := chat.ClientContextualInfo{
-		IsDarkMode:      false,
-		TimeSinceLoaded: 10,
-		PageHeight:      1014,
-		PageWidth:       1055,
-		PixelRatio:      1,
-		ScreenHeight:    1080,
-		ScreenWidth:     1920,
-		AppName:         "chatgpt.com",
+		IsDarkMode:                      false,
+		TimeSinceLoaded:                 10,
+		PageHeight:                      1014,
+		PageWidth:                       1055,
+		PixelRatio:                      1,
+		ScreenHeight:                    1080,
+		ScreenWidth:                     1920,
+		AppName:                         "chatgpt.com",
+		AppSurface:                      "codex_browser",
+		SupportsPreciseLocationDeferral: true,
+		HasWebPushCapabilities:          true,
+		SupportedBeaconActions:          []string{"open_plan_pricing", "open_dot_with_draft"},
+		WebPushNotificationPermission:   "default",
 	}
 	if backend != nil {
 		if sec := backend.TimeSinceLoadedSeconds(); sec > 0 {
@@ -170,16 +179,23 @@ func messageHasAssetPointer(message chat.Message) bool {
 }
 
 func applyFConversationPayloadDefaults(backend *chatgpt_backend.Client, chatReq *chat.Request) {
+	// 2026-12 /f/conversation 线上字段: 旧版 conversation_mode / enable_message_followups /
+	// supports_buffering / thinking_effort / paragen_cot_summary_display_override / force_parallel_switch
+	// 已被服务端移除，这些字段不进入线路请求体（见 chat.Request 的 json:"-"）。
 	chatReq.ClientPrepareState = string(fConversationPrepareStateSuccess)
-	chatReq.EnableMessageFollowups = true
-	chatReq.SupportsBuffering = true
+	chatReq.IsDoNotRemember = false
 	chatReq.SupportedEncodings = []string{"v1"}
-	chatReq.HistoryAndTrainingDisabled = false
-	chatReq.ParagenCotSummaryDisplayOverride = "allow"
-	chatReq.ForceParallelSwitch = "auto"
-	if strings.TrimSpace(chatReq.ThinkingEffort) == "" {
-		chatReq.ThinkingEffort = "standard"
+	if chatReq.TurnAttribution == nil {
+		chatReq.TurnAttribution = map[string]string{"turn_trigger": "composer"}
 	}
+	if chatReq.BrowserContext == nil {
+		chatReq.BrowserContext = map[string]string{"instance_id": browserfp.BrowserInstanceID()}
+	}
+	if chatReq.GenuiStateSnapshots == nil {
+		chatReq.GenuiStateSnapshots = []interface{}{}
+	}
+	chatReq.SupportsBazaarBottom = true
+	chatReq.SupportsBazaarAdFollows = true
 	applyClientContextualInfo(backend, chatReq)
 }
 
@@ -216,28 +232,33 @@ func prepareFConversationState(backend *chatgpt_backend.Client, chatReq *chat.Re
 	if parentMessageID == "" {
 		parentMessageID = "client-created-root"
 	}
+	partialText := partialQueryText(chatReq)
 	payload := map[string]interface{}{
-		"action":                "next",
-		"fork_from_shared_post": false,
-		"parent_message_id":     parentMessageID,
-		"model":                 conversationPrepareModel(chatReq.Model),
-		"client_prepare_state":  string(prepareState),
-		"timezone_offset_min":   chatReq.TimeZoneOffsetMin,
-		"timezone":              chatReq.Timezone,
-		"conversation_mode":     map[string]string{"kind": "primary_assistant"},
-		"system_hints":          []string{},
-		"supports_buffering":    true,
-		"supported_encodings":   []string{"v1"},
-		"client_contextual_info": map[string]interface{}{
-			"app_name": "chatgpt.com",
-		},
-		"thinking_effort": "standard",
+		"action":                      "next",
+		"model":                       conversationPrepareModel(chatReq.Model),
+		"parent_message_id":           parentMessageID,
+		"timezone":                    chatReq.Timezone,
+		"timezone_offset_min":         chatReq.TimeZoneOffsetMin,
+		"is_do_not_remember":          chatReq.IsDoNotRemember,
+		"client_contextual_info":      chatReq.ClientContextualInfo,
+		"browser_context":             map[string]string{"instance_id": browserfp.BrowserInstanceID()},
+		"supported_encodings":         []string{"v1"},
+		"client_prepare_state":        string(prepareState),
+		"client_prepare_dispatch":     "debounced",
+		"client_prepare_source":       "composer_editor_state",
+		"local_function_names":        []string{"local.continue_in_work"},
+		"client_prepare_draft_length": len([]rune(partialText)),
 	}
 	if prepareState == fConversationPrepareStateSent || prepareState == fConversationPrepareStateSuccess {
 		payload["partial_query"] = partialQueryFromChatRequest(chatReq)
+		payload["client_prepare_dispatch"] = "immediate"
+		payload["client_prepare_source"] = "context_change"
 	}
 	if chatReq.ConversationId != "" {
 		payload["conversation_id"] = chatReq.ConversationId
+	}
+	if len(chatReq.SystemHints) > 0 {
+		payload["system_hints"] = append([]string(nil), chatReq.SystemHints...)
 	}
 	if mimeTypes := attachmentMimeTypes(chatReq); len(mimeTypes) > 0 {
 		payload["attachment_mime_types"] = mimeTypes
@@ -251,7 +272,8 @@ func prepareFConversationState(backend *chatgpt_backend.Client, chatReq *chat.Re
 	headers.Set("content-type", "application/json")
 	headers.Set("x-openai-target-path", path)
 	headers.Set("x-openai-target-route", path)
-	applySentinelHeaders(headers, backend, turnTraceID)
+	applyConversationTurnHeaders(headers)
+	applyConversationSentinelHeaders(headers, backend, turnTraceID)
 	if previousConduitToken != "" {
 		headers.Set("x-conduit-token", previousConduitToken)
 	}
@@ -337,4 +359,87 @@ func attachmentMimeTypes(chatReq *chat.Request) []string {
 		}
 	}
 	return result
+}
+
+const conversationTurnActionsHeader = "open_entity_detail,run_plugin_tool,run_action_plugin,launch_ecosystem_widget,open_chatgpt_plan_review,open_chatgpt_plan_review_direct,open_chatgpt_plan_review_preferred_pro_tier,use_music_player"
+
+// applyConversationTurnHeaders 设置 2026-12 抓包中 /f/conversation(-prepare) 的 composer/UI 能力头。
+func applyConversationTurnHeaders(headers tls_client_httpi.Headers) {
+	headers.Set("oai-genui-client-actions", conversationTurnActionsHeader)
+	headers.Set("x-oai-mcp-form-version", "2")
+	headers.Set("x-openai-beacon-dot-drafts", "1")
+	headers.Set("x-openai-beacon-dot-handoff", "2")
+	headers.Set("x-openai-beacon-google-auth", "1")
+	headers.Set("x-openai-beacon-workspace-discovery-plugin-usage", "1")
+}
+
+// applyConversationSentinelHeaders 对齐 2026-12 抓包：/f/conversation 只带 prepare-token / proof / turnstile / so，
+// 不再发送 finalize 返回的 chat-requirements-token（该 token 留给 sentinel ping 使用）。
+func applyConversationSentinelHeaders(headers tls_client_httpi.Headers, backend *chatgpt_backend.Client, turnTraceID string) {
+	if backend == nil || backend.Auth == nil {
+		return
+	}
+	if backend.Auth.PrepareToken != "" {
+		headers.Set("openai-sentinel-chat-requirements-prepare-token", backend.Auth.PrepareToken)
+	}
+	if backend.Auth.ProofWork.Ospt != "" {
+		headers.Set("openai-sentinel-proof-token", backend.Auth.ProofWork.Ospt)
+	}
+	if backend.Auth.TurnstileToken != "" {
+		headers.Set("openai-sentinel-turnstile-token", backend.Auth.TurnstileToken)
+	}
+	if soToken := backend.EnsureSOToken(); soToken != "" {
+		headers.Set("openai-sentinel-so-token", soToken)
+	}
+	if turnTraceID != "" {
+		headers.Set("x-oai-turn-trace-id", turnTraceID)
+	}
+}
+
+// conversationInit 调用 /backend-api/conversation/init 建立会话上下文（对齐浏览器每轮都会调用）。
+// 失败不阻断主链路（与原版 aurora 行为一致）。
+func conversationInit(backend *chatgpt_backend.Client) {
+	if backend == nil {
+		return
+	}
+	path := "/backend-api/conversation/init"
+	url := backend.BaseURL + path
+	timezone, offset := backend.ChatTimezone()
+	payload := map[string]interface{}{
+		"conversation_id":         nil,
+		"conversation_origin":     nil,
+		"gizmo_id":                nil,
+		"requested_default_model": nil,
+		"system_hints":            nil,
+		"timezone":                timezone,
+		"timezone_offset_min":     offset,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	headers, cookies := backend.Headers(url)
+	headers.Set("accept", "*/*")
+	headers.Set("content-type", "application/json")
+	headers.Set("x-openai-target-path", path)
+	headers.Set("x-openai-target-route", path)
+	headers.Set("x-openai-rate-limit-join-workspace-composer", "1")
+	resp, err := backend.HTTP.Request(tls_client_httpi.POST, url, headers, cookies, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	_ = resp.Body.Close()
+}
+
+// partialQueryText 返回最后一条 user 消息文本（用于 prepare 的 draft_length）。
+func partialQueryText(chatReq *chat.Request) string {
+	message := latestUserMessage(chatReq.Messages)
+	texts := make([]string, 0, len(message.Content.Parts))
+	for _, part := range message.Content.Parts {
+		if text, ok := part.(string); ok {
+			texts = append(texts, text)
+		}
+	}
+	return strings.Join(texts, "")
 }

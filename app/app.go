@@ -3,7 +3,12 @@ package app
 import (
 	"chat2api/app/conf"
 	"chat2api/app/env"
+	_ "chat2api/app/platform/anthropic"
+	_ "chat2api/app/platform/gemini"
+	_ "chat2api/app/platform/openai"
 	"chat2api/app/router"
+	"chat2api/app/service"
+	"chat2api/app/store"
 	"chat2api/pkg/logx"
 	"context"
 	"os"
@@ -29,6 +34,9 @@ func Run(ctx context.Context) {
 
 	// conf
 	cleanups.push(conf.Init(ctx))
+
+	// management store (users / groups / api keys / accounts / proxies)
+	cleanups.push(initManagementStore(ctx))
 
 	// gin
 	cleanups.push(router.Init(ctx))
@@ -85,4 +93,29 @@ func (s *stack) push(item func(context.Context)) {
 
 func (s *stack) next() bool {
 	return len(s.items) > 0
+}
+
+// initManagementStore 初始化管理存储（SQLite），并把存储账号同步到 token_pool。
+func initManagementStore(ctx context.Context) func(context.Context) {
+	st, err := store.Init(ctx)
+	if err != nil {
+		logx.WithContext(ctx).Fatalf("init management store failed: %+v", err)
+		return func(context.Context) {}
+	}
+	st.SetPoolSyncHook(st.SyncPool)
+	conf.SetPoolSyncHook(func() {
+		if cur := store.Get(); cur != nil {
+			cur.SyncPool()
+		}
+	})
+	// 首次启动：从旧 YAML 配置导入账号与本地 key，同步账号池
+	st.SyncFromLegacyIfEmpty()
+	// 渠道监控后台循环
+	monitorCtx, cancel := context.WithCancel(context.Background())
+	service.StartMonitorLoop(monitorCtx)
+	logx.WithContext(ctx).Infof("management store ready: path=%s stats=%+v", st.Path(), st.Stats())
+	return func(cleanupCtx context.Context) {
+		cancel()
+		_ = st.Close()
+	}
 }

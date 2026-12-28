@@ -190,7 +190,24 @@ func ensureAuthTokens(path string, cfg *app) error {
 	return saveAuthTokens(path, cfg.Auth.AccessTokens)
 }
 
+var poolSyncHook func()
+
+// SetPoolSyncHook 注册账号池重建后的同步回调（管理存储账号优先于 YAML 账号）。
+func SetPoolSyncHook(fn func()) {
+	poolSyncHook = fn
+}
+
+// RebuildTokenPoolFromConfig 直接按 YAML 配置重建账号池（不触发同步回调，避免递归）。
+func RebuildTokenPoolFromConfig() {
+	cfg := GetApp()
+	normalizeConfigInternal(&cfg, false)
+}
+
 func normalizeConfig(cfg *app) {
+	normalizeConfigInternal(cfg, true)
+}
+
+func normalizeConfigInternal(cfg *app, triggerHook bool) {
 	cfg.Auth.AccessTokens = nonEmptyAuthTokens(cfg.Auth.AccessTokens)
 	for i, token := range cfg.Auth.AccessTokens {
 		cfg.Auth.AccessTokens[i] = normalizeAuthToken(token)
@@ -198,19 +215,31 @@ func normalizeConfig(cfg *app) {
 	cfg.Auth.AccessTokenPrefix = nonEmptyAccessTokenPrefixes(cfg.Auth.AccessTokenPrefix)
 	pool := token_pool.GetAccessTokenPool()
 	pool.Reset()
-	for _, account := range cfg.ChatGPTs {
+	for index, account := range cfg.ChatGPTs {
 		token := strings.TrimSpace(account.AccessToken)
 		token = strings.TrimPrefix(token, "Bearer ")
 		if token == "" {
 			continue
 		}
+		// 优先使用 JWT exp 作为真实过期时间，解析失败才回退 24h。
+		expiresAt := ParseJWTExpiry(token)
+		if expiresAt <= 0 {
+			expiresAt = time.Now().Add(24 * time.Hour).Unix()
+		}
 		pool.AddAccessToken(&token_pool.AccessToken{
-			Token:      "Bearer " + token,
-			ExpiresAt:  time.Now().Add(24 * time.Hour).Unix(),
-			Proxy:      strings.TrimSpace(account.Proxy),
-			PUID:       account.ResolvePUID(),
-			TeamUserID: account.ResolveTeamUserID(),
+			Token:        "Bearer " + token,
+			ExpiresAt:    expiresAt,
+			RefreshToken: strings.TrimSpace(account.RefreshToken),
+			AccountIndex: index,
+			Proxy:        strings.TrimSpace(account.Proxy),
+			PUID:         account.ResolvePUID(),
+			TeamUserID:   account.ResolveTeamUserID(),
 		})
+	}
+	if triggerHook {
+		if hook := poolSyncHook; hook != nil {
+			hook()
+		}
 	}
 }
 
@@ -482,4 +511,21 @@ func splitEnvList(value string) []string {
 		}
 	}
 	return out
+}
+
+var (
+	activeConfigPathMu sync.RWMutex
+	activeConfigPath   string
+)
+
+func setActiveConfigPath(path string) {
+	activeConfigPathMu.Lock()
+	defer activeConfigPathMu.Unlock()
+	activeConfigPath = path
+}
+
+func getActiveConfigPath() string {
+	activeConfigPathMu.RLock()
+	defer activeConfigPathMu.RUnlock()
+	return activeConfigPath
 }

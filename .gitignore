@@ -36,3 +36,6 @@ test
 conf/**
 !/conf/app.demo.yaml
 refer
+.superpowers/
+node_modules/
+web/**/node_modules/

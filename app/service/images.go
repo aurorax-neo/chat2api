@@ -71,7 +71,7 @@ func ImagesGenerations(c *gin.Context) {
 		ResponseFormat: req.ResponseFormat,
 	})
 	if err != nil {
-		common.ErrorResponse(c, http.StatusBadGateway, "image generation failed", err.Error())
+		common.ErrorResponse(c, upstreamErrorStatus(err), "image generation failed", err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, result)
@@ -104,7 +104,7 @@ func ImagesEdits(c *gin.Context) {
 		ResponseFormat: req.ResponseFormat,
 	})
 	if err != nil {
-		common.ErrorResponse(c, http.StatusBadGateway, "image edit failed", err.Error())
+		common.ErrorResponse(c, upstreamErrorStatus(err), "image edit failed", err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, result)
@@ -137,7 +137,7 @@ func handleMultipartImagesEdits(c *gin.Context) {
 		ResponseFormat: c.PostForm("response_format"),
 	})
 	if err != nil {
-		common.ErrorResponse(c, http.StatusBadGateway, "image edit failed", err.Error())
+		common.ErrorResponse(c, upstreamErrorStatus(err), "image edit failed", err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, result)
@@ -203,62 +203,11 @@ func collectConversationImageResponse(c *gin.Context, prompt string, images []st
 }
 
 func collectAuroraConversationImageResponse(c *gin.Context, prompt string, tool responses.Tool) (map[string]interface{}, error) {
-	backend, err := chatgpt_backend.New(c.Request.Header.Get("Authorization"), chatgpt_backend.Retry())
-	if err != nil {
-		return nil, err
-	}
+	// 与普通对话共用 2026-12 线上协议（conversation/init + prepare + 新 WireBody + 新请求头）。
 	chatReq := imageConversationRequest(prompt, nil, tool)
-	applyChatTargetDefaults(backend, chatReq)
-	applyFConversationPayloadDefaults(backend, chatReq)
-	turnTraceID := uuid.New().String()
-	conduitToken, err := prepareFConversation(backend, chatReq, turnTraceID)
+	resp, backend, err := sendChatRequest(c, chatReq)
 	if err != nil {
 		return nil, err
-	}
-	payload := map[string]interface{}{
-		"action":                   "next",
-		"messages":                 auroraImageMessages(prompt),
-		"parent_message_id":        uuid.New().String(),
-		"model":                    imageChatModel(tool.Model),
-		"client_prepare_state":     string(fConversationPrepareStateSuccess),
-		"timezone_offset_min":      chatReq.TimeZoneOffsetMin,
-		"timezone":                 chatReq.Timezone,
-		"conversation_mode":        map[string]string{"kind": "primary_assistant"},
-		"enable_message_followups": true,
-		"system_hints":             []string{"picture_v2"},
-		"supports_buffering":       true,
-		"supported_encodings":      []string{"v1"},
-		"client_contextual_info": map[string]interface{}{
-			"is_dark_mode":      false,
-			"time_since_loaded": 1200,
-			"page_height":       1072,
-			"page_width":        1724,
-			"pixel_ratio":       1.2,
-			"screen_height":     1440,
-			"screen_width":      2560,
-			"app_name":          "chatgpt.com",
-		},
-		"paragen_cot_summary_display_override": "allow",
-		"force_parallel_switch":                "auto",
-		"thinking_effort":                      "standard",
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	upstreamURL := backend.BaseURL + "/backend-api/f/conversation"
-	headers, cookies := backend.Headers(upstreamURL)
-	headers.Set("accept", "text/event-stream")
-	headers.Set("content-type", "application/json")
-	headers.Set("oai-echo-logs", "0,943,1,65876,0,68124,1,68930")
-	headers.Set("oai-telemetry", "[1,null]")
-	applySentinelHeaders(headers, backend, turnTraceID)
-	if conduitToken != "" {
-		headers.Set("x-conduit-token", conduitToken)
-	}
-	resp, err := backend.HTTP.Request(tls_client_httpi.POST, upstreamURL, headers, cookies, strings.NewReader(string(body)))
-	if err != nil {
-		return nil, fmt.Errorf("upstream request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

@@ -36,12 +36,12 @@ type Options struct {
 func DefaultOptions() Options {
 	return Options{
 		UserAgent:           browserfp.UserAgents[0],
-		Languages:           []string{"en-US", "en"},
+		Languages:           []string{"zh-CN", "en-US", "zh", "en"},
 		Platform:            "Win32",
 		ScreenWidth:         1920,
 		ScreenHeight:        1080,
-		HardwareConcurrency: 8,
-		Timezone:            "America/Los_Angeles",
+		HardwareConcurrency: 12,
+		Timezone:            "Asia/Shanghai",
 		PageOpenedSeconds:   10,
 		JSHeapSizeLimit:     4294967296,
 	}

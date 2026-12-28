@@ -1,8 +1,12 @@
 package browserfp
 
 import (
+	crand "crypto/rand"
+	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,27 +44,17 @@ func LanguageSlices() [][]string {
 
 // UserAgents 真实 Chrome UA 池。
 var UserAgents = []string{
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
 }
 
 // Languages 浏览器 navigator.languages 组合。
 var Languages = []Language{
+	{"zh-CN", "zh-CN,en-US,zh,en"},
 	{"en-US", "en-US,en"},
-	{"zh-CN", "zh-CN,zh"},
-	{"en-GB", "en-GB,en"},
-	{"ja", "ja,en"},
-	{"de", "de,en"},
-	{"fr", "fr,en"},
-	{"es", "es,en"},
-	{"ko", "ko,en"},
 }
 
 // Platforms 浏览器 navigator.platform 值。
-var Platforms = []string{"Win32", "Win32", "MacIntel", "Linux x86_64", "Linux armv8l", "Linux i686"}
+var Platforms = []string{"Win32"}
 
 // DocumentKeys document 上 own-enumerable 属性名池。
 var DocumentKeys = []string{
@@ -108,12 +102,18 @@ var NavigatorProbes = []string{
 // 浏览器中 hPt(Array.from(document.scripts).map(e=>e?.src).filter(e=>e))
 // 会随机选一个 script URL。
 var ScriptURLs = []string{
-	"https://chatgpt.com/backend-api/sentinel/sdk.js",
-	"https://chatgpt.com/sentinel/20260423af3c/sdk.js",
+	"https://chatgpt.com/cdn-cgi/challenge-platform/scripts/jsd/api.js?onload=jsdOnload",
+	"https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/router-entry-5b53ba630d75598160e3dd0541cbb754f405e6ac739b3f442adee03b86d8078d.js",
+	"https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/344106.56e833f13b.js",
+	"https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/602065.4d39962d0a.js",
+	"https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/405789.12b9fdf2c6.js",
 }
 
-// DefaultBuildID 当前 chatgpt.com 的 data-build 属性。
-const DefaultBuildID = "prod-dbbd612ddb47498515c3eecf8579bcafa0066e07"
+// DefaultBuildID 当前 chatgpt.com 的 data-build 属性（2026-12-25 实测，运行时优先用首页解析到的值）。
+const DefaultBuildID = "8b7214a92b285da4c9362be7b4659b194ee79743"
+
+// AppVersion 前端版本号（oai-client-version / 遥测 version，2026-12-25 实测）。
+const AppVersion = "26.1224.91201"
 
 // VendorForPlatform 返回给定平台的 navigator.vendor 值。
 func VendorForPlatform(platform string) string {
@@ -132,6 +132,7 @@ type Profile struct {
 	Language              string
 	BuildID               string
 	Platform              string
+	Timezone              string
 	ScreenWidth           int
 	ScreenHeight          int
 	ScreenAvailHeight     int
@@ -166,23 +167,11 @@ func Generate(rng *rand.Rand) *Profile {
 		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
 	}
 
-	// 上游风控对齐：默认偏英文桌面 Chrome，减少中文 locale / 移动平台噪声。
-	lang := Languages[0] // en-US
-	for _, item := range Languages {
-		if item.Code == "en-US" {
-			lang = item
-			break
-		}
-	}
+	// 对齐 2026-12 Codex WebView 抓包画像：Win32 + zh-CN + Asia/Shanghai。
+	lang := Languages[0]
 	platform := "Win32"
-	sr := screenResolutions[rng.Intn(len(screenResolutions))]
-	sw, sh := sr[0]+rng.Intn(101)-50, sr[1]+rng.Intn(101)-50
-	if sw < 1024 {
-		sw = 1024
-	}
-	if sh < 600 {
-		sh = 600
-	}
+	sr := codexScreenResolutions[rng.Intn(len(codexScreenResolutions))]
+	sw, sh := sr[0], sr[1]
 
 	vendorIdx := rng.Intn(len(webglUnmaskedVendors))
 
@@ -193,23 +182,31 @@ func Generate(rng *rand.Rand) *Profile {
 		Language: lang.Code,
 		BuildID:  DefaultBuildID,
 		Platform: platform,
+		Timezone: "Asia/Shanghai",
 
 		ScreenWidth:       sw,
 		ScreenHeight:      sh,
-		ScreenAvailHeight: sh - (20 + rng.Intn(40)),
+		ScreenAvailHeight: sh - 40,
 		ScreenColorDepth:  24,
 
-		HardwareConcurrency: pickInt(rng, []int{4, 8, 12, 16, 20, 24, 32}),
-		DeviceMemory:        pickInt(rng, []int{4, 8, 16, 32}),
-		JSHeapSizeLimit:     pickInt64(rng, []int64{2_147_483_648, 4_294_967_296, 8_589_934_592, 17_179_869_184}),
+		HardwareConcurrency: pickInt(rng, []int{12, 8, 16, 24}),
+		DeviceMemory:        pickInt(rng, []int{8, 4}),
+		JSHeapSizeLimit:     pickInt64(rng, []int64{4_395_630_592, 4_294_967_296, 2_147_483_648}),
 
-		NetworkDownlink: networkDownlinks[rng.Intn(len(networkDownlinks))],
-		NetworkRTT:      networkRTTs[rng.Intn(len(networkRTTs))],
+		NetworkDownlink: 10,
+		NetworkRTT:      50,
 
-		DevicePixelRatio: devicePixelRatios[rng.Intn(len(devicePixelRatios))],
+		DevicePixelRatio: 1,
 
-		TimezoneOffset: (rng.Intn(23) - 12) * 60,
+		TimezoneOffset: -480,
 	}
+}
+
+var codexScreenResolutions = [][2]int{
+	{1920, 1080},
+	{2560, 1440},
+	{1536, 864},
+	{1366, 768},
 }
 
 // ─── 内部辅助 ──────────────────────────────────────────────────────────────
@@ -217,3 +214,41 @@ func Generate(rng *rand.Rand) *Profile {
 func pickStr(rng *rand.Rand, opts []string) string { return opts[rng.Intn(len(opts))] }
 func pickInt(rng *rand.Rand, opts []int) int       { return opts[rng.Intn(len(opts))] }
 func pickInt64(rng *rand.Rand, opts []int64) int64 { return opts[rng.Intn(len(opts))] }
+
+// ─── 遥测会话 (oai-client-session) ─────────────────────────────────────────
+
+var (
+	clientSessionOnce sync.Once
+	clientSessionID   string
+	clientSessionTS   int64
+)
+
+// ClientSessionHeaderValue 返回 oai-client-session 头所需 JSON（进程级稳定）。
+func ClientSessionHeaderValue() string {
+	clientSessionOnce.Do(func() {
+		clientSessionID = randomUUID()
+		clientSessionTS = time.Now().UnixMilli()
+	})
+	return `{"client_session_id":"` + clientSessionID + `","client_session_start_ts":` + strconv.FormatInt(clientSessionTS, 10) + `}`
+}
+
+// BrowserInstanceID 返回 browser_context.instance_id（进程级稳定）。
+func BrowserInstanceID() string {
+	browserInstanceOnce.Do(func() {
+		browserInstanceID = randomUUID()
+	})
+	return browserInstanceID
+}
+
+var (
+	browserInstanceOnce sync.Once
+	browserInstanceID   string
+)
+
+func randomUUID() string {
+	var b [16]byte
+	_, _ = crand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}

@@ -17,7 +17,11 @@ type Event struct {
 	Name         string       `json:"name,omitempty"`
 	CallID       string       `json:"call_id,omitempty"`
 	Arguments    string       `json:"arguments,omitempty"`
+	SummaryIndex *int         `json:"summary_index,omitempty"`
 }
+
+// IntPtr 返回指向整数的指针（用于 sequence index 0 也要输出的字段）。
+func IntPtr(v int) *int { return &v }
 
 func CreatedEvent(responseID string, model string, created int64) Event {
 	return Event{EventID: EventID(), Type: "response.created", Response: &Response{

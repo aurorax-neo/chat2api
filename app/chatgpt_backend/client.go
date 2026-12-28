@@ -2,6 +2,7 @@ package chatgpt_backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"chat2api/app/constant"
 	"chat2api/app/so"
 	"chat2api/app/token_pool"
+	"chat2api/app/turnstile"
 
 	"github.com/aurorax-neo/tls_client_httpi"
 	"github.com/aurorax-neo/tls_client_httpi/tls_client"
@@ -76,6 +78,11 @@ type soSegment struct {
 }
 
 func New(token string, retry int) (*Client, error) {
+	return NewWithContext(context.Background(), token, retry)
+}
+
+// NewWithContext 与 New 相同，但会从 ctx 读取管理存储的 API Key（账号分组选择）。
+func NewWithContext(ctx context.Context, token string, retry int) (*Client, error) {
 	token = strings.TrimSpace(token)
 	localToken := strings.TrimSpace(strings.TrimPrefix(token, "Bearer "))
 	appConf := conf.GetApp()
@@ -86,13 +93,22 @@ func New(token string, retry int) (*Client, error) {
 		return newClient(token, "")
 	}
 	if !token_pool.GetAccessTokenPool().IsEmpty() {
-		accessToken := token_pool.GetAccessTokenPool().GetAccessToken()
-		if accessToken == nil || accessToken.Token == "" {
-			return nil, fmt.Errorf("access token pool is empty")
+		accessToken, err := resolvePoolToken(ctx)
+		if err != nil {
+			return nil, err
 		}
 		client, err := newClient(accessToken.Token, accessToken.Proxy)
+		if err != nil && isTokenAuthError(err) {
+			// access_token 可能被上游提前失效：强制用 refresh_token 续期后重试一次。
+			if refreshed, refreshErr := refreshPoolToken(accessToken); refreshErr == nil && refreshed != nil && refreshed.Token != accessToken.Token {
+				client, err = newClient(refreshed.Token, refreshed.Proxy)
+				if client != nil {
+					applyAccountMeta(client, refreshed)
+				}
+			}
+		}
 		if client == nil && retry > 0 {
-			return New(token, retry-1)
+			return NewWithContext(ctx, token, retry-1)
 		}
 		if client != nil {
 			applyAccountMeta(client, accessToken)
@@ -184,8 +200,8 @@ func applyAccountMeta(c *Client, meta *token_pool.AccessToken) {
 func (c *Client) Headers(url string) (tls_client_httpi.Headers, tls_client_httpi.Cookies) {
 	headers := tls_client_httpi.Headers{}
 	headers.Set("accept", "*/*")
-	headers.Set("accept-language", "en-US,en;q=0.9")
-	headers.Set("oai-language", "en-US")
+	headers.Set("accept-language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+	headers.Set("oai-language", "zh-CN")
 	headers.Set("origin", c.BaseURL)
 	if c.ConversationID != "" {
 		headers.Set("referer", c.BaseURL+"/c/"+c.ConversationID)
@@ -193,7 +209,7 @@ func (c *Client) Headers(url string) (tls_client_httpi.Headers, tls_client_httpi
 		headers.Set("referer", c.BaseURL+"/")
 	}
 	headers.Set("priority", "u=1, i")
-	headers.Set("sec-ch-ua", `"Chromium";v="148", "Google Chrome";v="148", "Not/A)Brand";v="99"`)
+	headers.Set("sec-ch-ua", `"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158"`)
 	headers.Set("sec-ch-ua-mobile", "?0")
 	headers.Set("sec-ch-ua-platform", `"Windows"`)
 	headers.Set("sec-fetch-dest", "empty")
@@ -201,16 +217,17 @@ func (c *Client) Headers(url string) (tls_client_httpi.Headers, tls_client_httpi
 	headers.Set("sec-fetch-site", "same-origin")
 	headers.Set("user-agent", c.UserAgent)
 	headers.Set("oai-device-id", c.DeviceID)
+	headers.Set("oai-did", c.DeviceID)
 	headers.Set("oai-session-id", c.SessionID)
-	headers.Set("oai-client-build-number", common.ClientBuildNumber)
-	clientVersion := browserfp.DefaultBuildID
-	if fp := browserfp.Get(); fp != nil && fp.BuildID != "" {
-		clientVersion = fp.BuildID
-	}
-	if c.Pow.DataBuild != "" {
-		clientVersion = c.Pow.DataBuild
-	}
-	headers.Set("oai-client-version", clientVersion)
+	// 对齐 2026-12 Codex WebView 前端抓包: 不再发送 oai-client-build-number，
+	// oai-client-version 为前端版本号（不是 data-build），并带 Codex WebView 标记与遥测会话。
+	headers.Set("oai-client-version", browserfp.AppVersion)
+	headers.Set("originator", "Codex Browser")
+	headers.Set("x-openai-web-frontend", "codex_webview")
+	headers.Set("x-openai-codex-window-type", "browser")
+	headers.Set("x-openai-rate-limit-join-workspace", "1")
+	headers.Set("x-openai-rejoin-pro-cta", "1")
+	headers.Set("oai-client-session", browserfp.ClientSessionHeaderValue())
 
 	if c.AccAuth != "" {
 		headers.Set("authorization", c.AccAuth)
@@ -233,9 +250,16 @@ func (c *Client) IsAuthenticated() bool {
 	return c.AccAuth != ""
 }
 
-// ChatTimezone 与 fingerprint 时区保持一致（America/Los_Angeles）。
+// ChatTimezone 与浏览器指纹时区保持一致（2026-12 抓包: Asia/Shanghai / -480）。
 func (c *Client) ChatTimezone() (string, int) {
-	return "America/Los_Angeles", 480
+	if fp := browserfp.Get(); fp != nil && fp.Timezone != "" {
+		offset := fp.TimezoneOffset
+		if offset == 0 {
+			offset = -480
+		}
+		return fp.Timezone, offset
+	}
+	return "Asia/Shanghai", -480
 }
 
 func (c *Client) TimeSinceLoadedSeconds() int {
@@ -268,14 +292,15 @@ func (c *Client) loadPowResources() {
 	headers.Set("upgrade-insecure-requests", "1")
 	response, err := c.HTTP.Request(tls_client_httpi.GET, c.BaseURL+"/", headers, cookies, nil)
 	if err != nil || response == nil {
-		c.Pow = Resources{ScriptSources: []string{defaultPowScript, sentinelSDKScript}, DataBuild: browserfp.DefaultBuildID}
+		c.Pow = Resources{DataBuild: browserfp.DefaultBuildID}
 		return
 	}
 	defer response.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024))
-	c.Pow = ParseResources(string(body))
-	if len(c.Pow.ScriptSources) == 0 {
-		c.Pow.ScriptSources = []string{defaultPowScript, sentinelSDKScript}
+	parsed := ParseResources(string(body))
+	c.Pow = Resources{
+		ScriptSources: absoluteScriptSources(parsed.ScriptSources),
+		DataBuild:     parsed.DataBuild,
 	}
 	if c.Pow.DataBuild == "" {
 		c.Pow.DataBuild = browserfp.DefaultBuildID
@@ -307,17 +332,11 @@ func (c *Client) loadRequirements() error {
 	}
 	var turnstileToken string
 	if prepare.Turnstile.Required && prepare.Turnstile.Dx != "" {
-		sourceP := ""
-		if c.AccAuth == "" {
-			sourceP = requirementsToken
-		}
-		turnstileToken = Solve(prepare.Turnstile.Dx, sourceP)
+		// 新版 turnstile 挑战是 35-opcode VM 字节码（浮点寄存器 ID），
+		// 求解必须携带与 prepare 相同的 requirementsToken 作为 XOR key 和 profile 来源。
+		turnstileToken, _ = turnstile.SolveDX(requirementsToken, prepare.Turnstile.Dx)
 		if turnstileToken == "" {
-			fallbackP := requirementsToken
-			if sourceP == requirementsToken {
-				fallbackP = ""
-			}
-			turnstileToken = Solve(prepare.Turnstile.Dx, fallbackP)
+			turnstileToken, _ = turnstile.SolveDX(requirementsToken, prepare.Turnstile.Dx)
 		}
 	}
 
@@ -449,13 +468,8 @@ type sentinelFinalizeResponse struct {
 func (c *Client) sentinelFinalize(prepareToken, proofToken, turnstileToken string) (*sentinelFinalizeResponse, error) {
 	path := "/sentinel/chat-requirements/finalize"
 	authURL, targetPath := c.backendPath(path)
+	// 2026-12 抓包: finalize body 只有 prepare_token，proof / turnstile 走请求头。
 	payload := map[string]string{"prepare_token": prepareToken}
-	if proofToken != "" {
-		payload["proofofwork"] = proofToken
-	}
-	if turnstileToken != "" {
-		payload["turnstile"] = turnstileToken
-	}
 	bodyJSON, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -464,6 +478,12 @@ func (c *Client) sentinelFinalize(prepareToken, proofToken, turnstileToken strin
 	headers.Set("content-type", "application/json")
 	headers.Set("x-openai-target-path", targetPath)
 	headers.Set("x-openai-target-route", targetPath)
+	if proofToken != "" {
+		headers.Set("openai-sentinel-proof-token", proofToken)
+	}
+	if turnstileToken != "" {
+		headers.Set("openai-sentinel-turnstile-token", turnstileToken)
+	}
 	response, err := c.HTTP.Request(tls_client_httpi.POST, authURL, headers, cookies, bytes.NewReader(bodyJSON))
 	if err != nil {
 		return nil, err

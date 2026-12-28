@@ -1,10 +1,12 @@
 package middleware
 
 import (
+	"chat2api/app/common"
 	"chat2api/pkg/logx"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -51,4 +53,12 @@ func newRequestID() string {
 		return hex.EncodeToString(b[:])
 	}
 	return fmt.Sprintf("%d", time.Now().UnixNano())
+}
+
+// Recovery 捕获 panic，记录堆栈并返回统一 500 错误，避免进程崩溃。
+func Recovery() gin.HandlerFunc {
+	return gin.CustomRecovery(func(c *gin.Context, recovered interface{}) {
+		logx.WithContext(c.Request.Context()).Errorf("panic recovered: %v", recovered)
+		common.ErrorResponse(c, http.StatusInternalServerError, "internal server error", nil)
+	})
 }
