@@ -2,11 +2,10 @@ package handler
 
 import (
 	"chat2api/app/conf"
-	_ "chat2api/app/platform/anthropic"
-	_ "chat2api/app/platform/gemini"
-	_ "chat2api/app/platform/openai"
+	_ "chat2api/app/platform/chatgpt"
 	"chat2api/app/router"
 	"chat2api/app/store"
+	_ "chat2api/app/translator/builtin"
 	"chat2api/pkg/logx"
 	"context"
 	"net/http"

@@ -54,6 +54,7 @@ type ImagesRespItem struct {
 }
 
 func ImagesGenerations(c *gin.Context) {
+	start := time.Now()
 	req := &ImagesGenerationsRequest{}
 	if err := c.BindJSON(req); err != nil {
 		common.ErrorResponse(c, http.StatusBadRequest, "Invalid parameter", nil)
@@ -74,6 +75,11 @@ func ImagesGenerations(c *gin.Context) {
 		common.ErrorResponse(c, upstreamErrorStatus(err), "image generation failed", err.Error())
 		return
 	}
+	count := len(result.Data)
+	if count <= 0 {
+		count = 1
+	}
+	recordImageUsage(c, req.Model, count, "/v1/images/generations", time.Since(start).Milliseconds())
 	c.JSON(http.StatusOK, result)
 }
 
@@ -82,6 +88,7 @@ func ImagesEdits(c *gin.Context) {
 		handleMultipartImagesEdits(c)
 		return
 	}
+	start := time.Now()
 	req := &ImagesEditsRequest{}
 	if err := c.BindJSON(req); err != nil {
 		common.ErrorResponse(c, http.StatusBadRequest, "Invalid parameter", nil)
@@ -107,10 +114,16 @@ func ImagesEdits(c *gin.Context) {
 		common.ErrorResponse(c, upstreamErrorStatus(err), "image edit failed", err.Error())
 		return
 	}
+	count := len(result.Data)
+	if count <= 0 {
+		count = 1
+	}
+	recordImageUsage(c, req.Model, count, "/v1/images/edits", time.Since(start).Milliseconds())
 	c.JSON(http.StatusOK, result)
 }
 
 func handleMultipartImagesEdits(c *gin.Context) {
+	start := time.Now()
 	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
 		common.ErrorResponse(c, http.StatusBadRequest, "Invalid multipart form", err.Error())
 		return
@@ -129,8 +142,9 @@ func handleMultipartImagesEdits(c *gin.Context) {
 		common.ErrorResponse(c, http.StatusBadRequest, "image is required", nil)
 		return
 	}
+	model := c.PostForm("model")
 	result, err := runOpenAIImages(c, prompt, images, imageOptions{
-		Model:          c.PostForm("model"),
+		Model:          model,
 		N:              intFromString(c.PostForm("n")),
 		Size:           c.PostForm("size"),
 		Quality:        c.PostForm("quality"),
@@ -140,6 +154,11 @@ func handleMultipartImagesEdits(c *gin.Context) {
 		common.ErrorResponse(c, upstreamErrorStatus(err), "image edit failed", err.Error())
 		return
 	}
+	count := len(result.Data)
+	if count <= 0 {
+		count = 1
+	}
+	recordImageUsage(c, model, count, "/v1/images/edits", time.Since(start).Milliseconds())
 	c.JSON(http.StatusOK, result)
 }
 

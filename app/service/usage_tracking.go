@@ -7,28 +7,48 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// recordStoreAPIKeyUsage 累加管理存储 API Key 的 token 用量（用于配额控制）、
-// 记录用户用量扣减（订阅/余额）并写入用量日志。
-func recordStoreAPIKeyUsage(c *gin.Context, tokens int) {
-	if c == nil || tokens <= 0 {
+func recordGatewayUsage(c *gin.Context, model, path string, stream bool, inputTokens, outputTokens, reasoningTokens, imageCount int, durationMS int64, statusCode int) {
+	st := store.Get()
+	if st == nil || c == nil {
 		return
 	}
 	key := store.APIKeyFromContext(c.Request.Context())
-	st := store.Get()
-	if st == nil {
-		return
-	}
-	if key != nil && key.ID > 0 {
-		st.AddAPIKeyUsage(key.ID, int64(tokens))
-	}
-	userID := int64(0)
-	keyID := int64(0)
+	var userID, keyID, groupID int64
+	platformName := store.PlatformChatGPT
 	if key != nil {
 		userID = key.UserID
 		keyID = key.ID
+		groupID = key.GroupID
+		if g := st.GetGroup(groupID); g != nil && strings.TrimSpace(g.Platform) != "" {
+			platformName = g.Platform
+		}
 	}
-	if userID > 0 {
-		st.ConsumeUserTokens(userID, int64(tokens))
+	if strings.TrimSpace(path) == "" {
+		path = strings.TrimSpace(c.FullPath())
+		if path == "" && c.Request != nil {
+			path = c.Request.URL.Path
+		}
 	}
-	st.RecordUsage(userID, keyID, "", strings.TrimSpace(c.FullPath()), tokens, 0)
+	_, _ = st.SettleRequestUsage(store.UsageSettlementInput{
+		UserID:          userID,
+		APIKeyID:        keyID,
+		GroupID:         groupID,
+		Platform:        platformName,
+		Model:           model,
+		RequestPath:     path,
+		Stream:          stream,
+		InputTokens:     inputTokens,
+		OutputTokens:    outputTokens,
+		ReasoningTokens: reasoningTokens,
+		ImageCount:      imageCount,
+		DurationMS:      durationMS,
+		StatusCode:      statusCode,
+	})
+}
+
+func recordImageUsage(c *gin.Context, model string, count int, path string, durationMS int64) {
+	if count <= 0 {
+		count = 1
+	}
+	recordGatewayUsage(c, model, path, false, 0, 0, 0, count, durationMS, 200)
 }

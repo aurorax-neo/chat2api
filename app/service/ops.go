@@ -2,6 +2,7 @@ package service
 
 import (
 	"chat2api/app/chatgpt_backend"
+	"chat2api/app/common"
 	"chat2api/app/conf"
 	"chat2api/app/platform"
 	"chat2api/app/store"
@@ -70,8 +71,17 @@ func monitorCredentials(st *store.Store, m *store.Monitor, kind string) *platfor
 		if m.AccountID != 0 && a.ID != m.AccountID {
 			continue
 		}
-		if m.GroupID != 0 && a.GroupID != m.GroupID {
-			continue
+		if m.GroupID != 0 {
+			matched := a.GroupID == m.GroupID
+			for _, gid := range a.GroupIDs {
+				if gid == m.GroupID {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
 		}
 		return &platform.Credentials{
 			AccountID: a.ID, Name: a.Name, Platform: a.Platform,
@@ -187,7 +197,7 @@ func applyRequestModeration(c *gin.Context, messages []completions.ApiMessage) (
 	}
 	decision := st.ModerateRequest(text)
 	if decision.Blocked {
-		mgmtError(c, 400, "content blocked by moderation policy: "+decision.Rule)
+		common.ErrorResponse(c, 400, "content blocked by moderation policy: "+decision.Rule, nil)
 		return messages, false
 	}
 	if decision.Action == "mask" && decision.Text != text {
@@ -241,7 +251,7 @@ func applyResponsesRequestModeration(c *gin.Context, apiReq *responses.ApiReq) b
 	}
 	decision := st.ModerateRequest(text)
 	if decision.Blocked {
-		mgmtError(c, 400, "content blocked by moderation policy: "+decision.Rule)
+		common.ErrorResponse(c, 400, "content blocked by moderation policy: "+decision.Rule, nil)
 		return false
 	}
 	if decision.Action == "mask" && decision.Text != text {

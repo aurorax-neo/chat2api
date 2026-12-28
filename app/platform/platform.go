@@ -1,8 +1,10 @@
-// Package platform 定义多平台适配层。
+// Package platform 定义多平台适配层与注册表。
 //
-// 当前仅内置 chatgpt（走现有 ChatGPT Web 管线），其余平台（OpenAI / Anthropic /
-// Gemini 等）通过 Adapter + Translator 接口预留接入点：所有平台统一暴露标准
-// Responses API（/v1/responses）语义，参考 CLIProxyAPI 的 translator 结构。
+// 当前仅内置并启用 chatgpt 平台，其余平台（openai / anthropic / gemini）
+// 保持预留禁用状态（Enabled=false, Status="planned"）。后续接入新平台只需：
+//  1. 在 app/translator/<platform>/responses 注册 FormatOpenAIResponse <-> Format<Platform> 转换器；
+//  2. 实现 Adapter 接口（统一消费标准 Responses API 请求、输出标准 Responses 事件/对象）；
+//  3. 调用 platform.RegisterAdapter(...) 注册启用。
 package platform
 
 import (
@@ -10,6 +12,8 @@ import (
 	"context"
 	"strings"
 	"sync"
+
+	"github.com/gin-gonic/gin"
 )
 
 type Kind string
@@ -21,43 +25,64 @@ const (
 	Gemini    Kind = "gemini"
 )
 
+// ToolStreamMode 控制流式请求包含 tools 时的上游输出策略：
+//   - ToolStreamBufferAndRetry: 缓冲整轮并保留工具拒答自动重试（/v1/responses，兼容 Codex CLI）
+//   - ToolStreamIncremental: 增量流式输出并保留 MAX_CONTINUE_COUNT 自动续写（/v1/chat/completions）
+type ToolStreamMode string
+
+const (
+	ToolStreamBufferAndRetry ToolStreamMode = "buffer_and_retry"
+	ToolStreamIncremental    ToolStreamMode = "incremental"
+)
+
+type ExecutionOptions struct {
+	ToolStreamMode ToolStreamMode
+	GinContext     *gin.Context
+	Credentials    *Credentials
+}
+
 type Descriptor struct {
 	Kind        Kind   `json:"kind"`
 	DisplayName string `json:"display_name"`
 	Enabled     bool   `json:"enabled"`
 	BuiltIn     bool   `json:"built_in"`
+	Status      string `json:"status"` // active | planned
 	Description string `json:"description"`
 }
 
-var descriptors = []Descriptor{
-	{Kind: ChatGPT, DisplayName: "ChatGPT (Web)", Enabled: true, BuiltIn: true, Description: "ChatGPT Web / Codex 账号池（内置适配，统一 /v1/responses 与 /v1/chat/completions）"},
-	{Kind: OpenAI, DisplayName: "OpenAI API", Enabled: false, BuiltIn: false, Description: "OpenAI Responses API 直连（原生即标准 Responses 格式，支持 wire_api=chat_completions 转换）"},
-	{Kind: Anthropic, DisplayName: "Anthropic Claude", Enabled: false, BuiltIn: false, Description: "Claude Messages API → 标准 Responses API 转换适配器（/v1/messages 映射）"},
-	{Kind: Gemini, DisplayName: "Google Gemini", Enabled: false, BuiltIn: false, Description: "Gemini generateContent / streamGenerateContent → 标准 Responses API 转换适配器"},
-}
-
-// Descriptors 返回全部平台描述（含禁用/预留平台）。
-func Descriptors() []Descriptor {
-	out := make([]Descriptor, len(descriptors))
-	copy(out, descriptors)
-	return out
-}
-
-func IsKnown(kind Kind) bool {
-	for _, d := range descriptors {
-		if d.Kind == kind {
-			return true
-		}
-	}
-	return false
-}
-
-func NormalizeKind(kind string) Kind {
-	kind = strings.ToLower(strings.TrimSpace(kind))
-	if kind == "" {
-		return ChatGPT
-	}
-	return Kind(kind)
+var baseDescriptors = []Descriptor{
+	{
+		Kind:        ChatGPT,
+		DisplayName: "ChatGPT (Web)",
+		Enabled:     true,
+		BuiltIn:     true,
+		Status:      "active",
+		Description: "ChatGPT Web / Codex 账号池（内置启用，统一经 CPA 转换层提供 /v1/responses 与 /v1/chat/completions）",
+	},
+	{
+		Kind:        OpenAI,
+		DisplayName: "OpenAI API",
+		Enabled:     false,
+		BuiltIn:     false,
+		Status:      "planned",
+		Description: "预留扩展口子：OpenAI 官方 / 兼容 API → 标准 Responses API（暂未启用）",
+	},
+	{
+		Kind:        Anthropic,
+		DisplayName: "Anthropic Claude",
+		Enabled:     false,
+		BuiltIn:     false,
+		Status:      "planned",
+		Description: "预留扩展口子：Claude Messages API → 标准 Responses API 转换适配器（暂未启用）",
+	},
+	{
+		Kind:        Gemini,
+		DisplayName: "Google Gemini",
+		Enabled:     false,
+		BuiltIn:     false,
+		Status:      "planned",
+		Description: "预留扩展口子：Gemini generateContent → 标准 Responses API 转换适配器（暂未启用）",
+	},
 }
 
 // Credentials 是单个上游账号的平台无关凭证。
@@ -83,58 +108,43 @@ type Model struct {
 	SupportsReasoning bool   `json:"supports_reasoning,omitempty"`
 }
 
-// Adapter 是平台接入契约：统一接收标准 Responses API 请求，输出标准 Responses 事件/响应。
+// Adapter 是平台接入契约：统一消费标准 Responses API 原始 JSON，输出标准 Responses 事件/响应。
 type Adapter interface {
 	Kind() Kind
-	// Responses 执行一次标准 Responses API 请求。stream=true 时通过 emit 发出事件，
-	// 同时返回完整 Response 供非流式或聚合使用。
-	Responses(ctx context.Context, req *responses.ApiReq, creds *Credentials, stream bool, emit func(responses.Event) error) (*responses.Response, error)
-	// Models 返回该平台账号可用模型列表。
+	ExecuteResponses(ctx context.Context, rawResponsesReq []byte, opts ExecutionOptions, emit func(responses.Event) error) (*responses.Response, error)
 	Models(ctx context.Context, creds *Credentials) ([]Model, error)
 }
 
-// RequestTranslator 把标准 Responses API 请求转换为平台原生请求体（参考 CLIProxyAPI translator）。
-type RequestTranslator interface {
-	ToPlatformRequest(req *responses.ApiReq) ([]byte, error)
-}
-
-// ResponseTranslator 把平台原生响应（JSON 或 SSE data）转换为标准 Responses API 对象/事件。
-type ResponseTranslator interface {
-	ToResponsesResponse(native []byte) (*responses.Response, error)
-	ToResponsesEvents(native []byte) ([]responses.Event, error)
-}
-
-// Translator 组合请求转换 + 响应转换，供非 chatgpt 平台实现。
-type Translator interface {
-	Kind() Kind
-	RequestTranslator() RequestTranslator
-	ResponseTranslator() ResponseTranslator
-}
-
 var (
-	regMu       sync.RWMutex
-	adapters    = map[Kind]Adapter{}
-	translators = map[Kind]Translator{}
+	regMu    sync.RWMutex
+	adapters = map[Kind]Adapter{}
 )
 
 func RegisterAdapter(a Adapter) {
+	regMu.Lock()
+	defer regMu.Unlock()
 	if a == nil {
 		return
 	}
+	adapters[a.Kind()] = a
+}
+
+func UnregisterAdapter(kind Kind) {
 	regMu.Lock()
 	defer regMu.Unlock()
-	adapters[a.Kind()] = a
-	for i := range descriptors {
-		if descriptors[i].Kind == a.Kind() {
-			descriptors[i].Enabled = true
-		}
-	}
+	delete(adapters, kind)
 }
 
 func GetAdapter(kind Kind) Adapter {
 	regMu.RLock()
 	defer regMu.RUnlock()
 	return adapters[kind]
+}
+
+func IsEnabled(kind Kind) bool {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	return adapters[kind] != nil
 }
 
 func RegisteredAdapters() []Kind {
@@ -147,17 +157,36 @@ func RegisteredAdapters() []Kind {
 	return out
 }
 
-func RegisterTranslator(t Translator) {
-	if t == nil {
-		return
-	}
-	regMu.Lock()
-	defer regMu.Unlock()
-	translators[t.Kind()] = t
-}
-
-func GetTranslator(kind Kind) Translator {
+func Descriptors() []Descriptor {
 	regMu.RLock()
 	defer regMu.RUnlock()
-	return translators[kind]
+	out := make([]Descriptor, len(baseDescriptors))
+	for i, d := range baseDescriptors {
+		if adapters[d.Kind] != nil {
+			d.Enabled = true
+			d.Status = "active"
+		} else {
+			d.Enabled = false
+			d.Status = "planned"
+		}
+		out[i] = d
+	}
+	return out
+}
+
+func IsKnown(kind Kind) bool {
+	for _, d := range baseDescriptors {
+		if d.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func NormalizeKind(kind string) Kind {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		return ChatGPT
+	}
+	return Kind(kind)
 }

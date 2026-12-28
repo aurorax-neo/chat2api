@@ -96,6 +96,11 @@ func (s *Store) DB() *sql.DB { return s.db }
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	globalMu.Lock()
+	if global == s {
+		global = nil
+	}
+	globalMu.Unlock()
 	if s.db != nil {
 		err := s.db.Close()
 		s.db = nil

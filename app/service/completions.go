@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"chat2api/app/chatgpt_backend"
 	"chat2api/app/common"
+	"chat2api/app/platform"
 	"chat2api/app/store"
 	"chat2api/app/token_pool"
+	"chat2api/app/translator"
 	"chat2api/app/types/chat"
 	"chat2api/app/types/completions"
+	"chat2api/app/types/responses"
 	"chat2api/pkg/logx"
 	"encoding/json"
 	"errors"
@@ -25,9 +28,9 @@ import (
 var errToolCallsStreamFinished = errors.New("tool calls stream finished")
 
 func Completions(c *gin.Context) {
+	start := time.Now()
 	apiReq := &completions.ApiReq{}
-	err := c.BindJSON(apiReq)
-	if err != nil {
+	if err := c.BindJSON(apiReq); err != nil {
 		common.ErrorResponse(c, http.StatusBadRequest, "Invalid parameter", nil)
 		return
 	}
@@ -39,65 +42,73 @@ func Completions(c *gin.Context) {
 	} else {
 		apiReq.Messages = moderated
 	}
-	// conversation_id 续聊：客户端只传 conversation_id 时，自动补齐上一轮 assistant 的 message_id。
-	if strings.TrimSpace(apiReq.ConversationId) != "" && strings.TrimSpace(apiReq.ParentMessageId) == "" {
-		apiReq.ParentMessageId = convStates.LastMessageID(apiReq.ConversationId)
+	_, adapter, ok := resolveActivePlatformAdapter(c)
+	if !ok {
+		return
 	}
-	// 标准 OpenAI 客户端（只回传完整 messages、不传 conversation_id）：
-	// 命中会话亲和缓存时复用上游 conversation_id，只发送本轮新增消息，避免每轮新建会话。
-	originalMessages := append([]completions.ApiMessage(nil), apiReq.Messages...)
-	autoAffinity := strings.TrimSpace(apiReq.ConversationId) == ""
-	if autoAffinity {
-		if rec, tail, ok := convAffinity.Lookup("chat", originalMessages); ok {
-			apiReq.ConversationId = rec.conversationID
-			apiReq.ParentMessageId = rec.lastMessageID
-			tailMessages := make([]completions.ApiMessage, len(originalMessages)-tail)
-			copy(tailMessages, originalMessages[tail:])
-			apiReq.Messages = tailMessages
-		}
+
+	origReqJSON, err := json.Marshal(apiReq)
+	if err != nil {
+		common.ErrorResponse(c, http.StatusBadRequest, "Invalid parameter", nil)
+		return
 	}
-	if err := prepareFunctionCallingRequest(apiReq); err != nil {
+	translatedReq, err := translator.TranslateRequest(translator.FormatOpenAIChat, translator.FormatOpenAIResponse, apiReq.Model, origReqJSON, apiReq.Stream)
+	if err != nil {
 		common.ErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
 		return
 	}
-	chatReq := completions.BuildChatRequest(apiReq)
-	if chatReq.Model == "" {
-		errStr := fmt.Sprint("Model is unsupported")
-		logx.WithContext(c.Request.Context()).Error(errStr)
-		common.ErrorResponse(c, http.StatusBadRequest, errStr, nil)
-		return
+
+	var transState any
+	var emit func(responses.Event) error
+	wroteStream := false
+	if apiReq.Stream {
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		emit = func(ev responses.Event) error {
+			rawEv, merr := json.Marshal(ev)
+			if merr != nil {
+				return merr
+			}
+			chunks := translator.TranslateStream(c.Request.Context(), translator.FormatOpenAIResponse, translator.FormatOpenAIChat, apiReq.Model, origReqJSON, translatedReq, rawEv, &transState)
+			for _, chunk := range chunks {
+				wroteStream = true
+				if _, werr := c.Writer.Write(chunk); werr != nil {
+					return werr
+				}
+			}
+			if len(chunks) > 0 {
+				c.Writer.Flush()
+			}
+			return nil
+		}
 	}
-	result, err := runChatCompletionConversation(c, apiReq, chatReq)
+
+	resp, err := adapter.ExecuteResponses(c.Request.Context(), translatedReq, platform.ExecutionOptions{
+		ToolStreamMode: platform.ToolStreamIncremental,
+		GinContext:     c,
+	}, emit)
 	if err != nil {
 		logx.WithContext(c.Request.Context()).Error(err.Error())
+		if apiReq.Stream && wroteStream {
+			_, _ = c.Writer.WriteString("data: [DONE]\n\n")
+			c.Writer.Flush()
+			return
+		}
 		common.ErrorResponse(c, upstreamErrorStatus(err), "upstream request failed", err.Error())
 		return
 	}
-	if result == nil {
+	if resp == nil {
 		return
 	}
-	if autoAffinity {
-		convAffinity.Save("chat", originalMessages, result.ConversationId, result.MessageId)
+	settleGatewayResponseUsage(c, apiReq.Model, "/v1/chat/completions", apiReq.Stream, resp, start, http.StatusOK)
+	if apiReq.Stream {
+		return
 	}
-	recordStoreAPIKeyUsage(c, completions.CountMessagesTokens(originalMessages)+completions.CountTokens(result.Content+result.Reasoning+result.ToolContent))
-	if !apiReq.Stream {
-		id := completions.GenerateCompletionID(29)
-		finishReason := result.FinishReason
-		if finishReason == "" {
-			finishReason = "stop"
-		}
-		resp := completions.NewApiRespJsonWithReasoning(id, apiReq.Model, result.Content, result.Reasoning, finishReason)
-		if len(result.ToolCalls) > 0 {
-			resp = completions.NewToolCallsApiRespJson(id, apiReq.Model, result.ToolContent, result.ToolCalls)
-			resp.Choices[0].Message.ReasoningContent = result.Reasoning
-		}
-		resp.ConversationId = result.ConversationId
-		resp.MessageId = result.MessageId
-		promptTokens := completions.CountMessagesTokens(originalMessages)
-		completionTokens := completions.CountTokens(result.Content + result.Reasoning + result.ToolContent)
-		resp.WithUsage(promptTokens, completionTokens)
-		c.JSON(http.StatusOK, resp)
-	}
+	rawResp, _ := json.Marshal(resp)
+	chatJSON := translator.TranslateNonStream(c.Request.Context(), translator.FormatOpenAIResponse, translator.FormatOpenAIChat, apiReq.Model, origReqJSON, translatedReq, rawResp, &transState)
+	c.Data(http.StatusOK, "application/json; charset=utf-8", chatJSON)
 }
 
 func runChatCompletionConversation(c *gin.Context, apiReq *completions.ApiReq, chatReq *chat.Request) (*chatResult, error) {

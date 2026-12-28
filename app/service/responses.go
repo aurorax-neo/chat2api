@@ -2,9 +2,11 @@ package service
 
 import (
 	"chat2api/app/common"
+	"chat2api/app/platform"
 	"chat2api/app/types/completions"
 	"chat2api/app/types/responses"
 	"chat2api/pkg/logx"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 )
 
 func Responses(c *gin.Context) {
+	start := time.Now()
 	apiReq := &responses.ApiReq{}
 	if err := c.BindJSON(apiReq); err != nil {
 		common.ErrorResponse(c, http.StatusBadRequest, "Invalid parameter", nil)
@@ -24,127 +27,71 @@ func Responses(c *gin.Context) {
 	if !applyResponsesRequestModeration(c, apiReq) {
 		return
 	}
-	// 非 chatgpt 平台（预留口子）：按 API Key 分组平台路由到对应适配器。
-	if dispatchPlatformResponses(c, apiReq) {
+	kind, adapter, ok := resolveActivePlatformAdapter(c)
+	if !ok {
 		return
 	}
-	if hasResponsesImageGenerationTool(apiReq) {
+	if kind == platform.ChatGPT && hasResponsesImageGenerationTool(apiReq) {
 		if err := runCodexImageResponses(c, apiReq); err != nil {
 			logx.WithContext(c.Request.Context()).Error(err.Error())
 			common.ErrorResponse(c, upstreamErrorStatus(err), "codex responses request failed", err.Error())
+			return
 		}
+		recordImageUsage(c, apiReq.Model, 1, "/v1/responses", time.Since(start).Milliseconds())
 		return
 	}
-	compReq := &completions.ApiReq{
-		Model:               responses.NormalizeModel(apiReq.Model),
-		Stream:              apiReq.Stream,
-		Messages:            completionMessagesFromResponse(apiReq),
-		Tools:               completionToolsFromResponses(apiReq.Tools),
-		ToolChoice:          completionToolChoiceFromResponses(apiReq.ToolChoice),
-		Temperature:         apiReq.Temperature,
-		TopP:                apiReq.TopP,
-		MaxTokens:           apiReq.MaxOutputTokens,
-		MaxCompletionTokens: apiReq.MaxOutputTokens,
-		User:                apiReq.User,
-		Metadata:            apiReq.Metadata,
-		Store:               apiReq.Store,
-		ConversationId:      strings.TrimSpace(apiReq.ConversationID),
-		ParentMessageId:     strings.TrimSpace(apiReq.ParentMessageID),
+
+	rawReq, err := json.Marshal(apiReq)
+	if err != nil {
+		common.ErrorResponse(c, http.StatusBadRequest, "Invalid parameter", nil)
+		return
 	}
-	// previous_response_id / conversation_id 续聊：复用上游会话上下文。
-	if strings.TrimSpace(apiReq.PreviousResponseID) != "" {
-		if convID, lastMsgID := convStates.LookupResponse(apiReq.PreviousResponseID); convID != "" && compReq.ConversationId == "" {
-			compReq.ConversationId = convID
-			if compReq.ParentMessageId == "" {
-				compReq.ParentMessageId = lastMsgID
+
+	seq := 0
+	var emit func(responses.Event) error
+	if apiReq.Stream {
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		emit = func(ev responses.Event) error {
+			ev.SequenceNumber = seq
+			seq++
+			_, werr := c.Writer.WriteString(responses.SSE(ev))
+			if werr == nil {
+				c.Writer.Flush()
 			}
-		}
-		applyResponseCallNames(compReq.Messages, convStates.LookupCallNames(apiReq.PreviousResponseID))
-	}
-	if compReq.ConversationId != "" && compReq.ParentMessageId == "" {
-		compReq.ParentMessageId = convStates.LastMessageID(compReq.ConversationId)
-	}
-	// 标准 Responses 客户端（只回传完整 input、不传 conversation_id / previous_response_id）：
-	// 命中会话亲和缓存时复用上游会话，只发送新增消息。
-	originalMessages := append([]completions.ApiMessage(nil), compReq.Messages...)
-	autoAffinity := strings.TrimSpace(compReq.ConversationId) == ""
-	affinityScope := "responses"
-	if cacheKey := strings.TrimSpace(apiReq.PromptCacheKey); cacheKey != "" {
-		affinityScope = "responses:pc:" + cacheKey
-	}
-	if autoAffinity {
-		if rec, tail, ok := convAffinity.Lookup(affinityScope, originalMessages); ok {
-			compReq.ConversationId = rec.conversationID
-			compReq.ParentMessageId = rec.lastMessageID
-			compReq.Messages = append([]completions.ApiMessage(nil), originalMessages[tail:]...)
+			return werr
 		}
 	}
-	if apiReq.Text != nil && apiReq.Text.Format != nil {
-		compReq.ResponseFormat = &completions.ResponseFormat{
-			Type:       apiReq.Text.Format.Type,
-			JSONSchema: apiReq.Text.Format.JSONSchema,
-		}
-	}
-	if apiReq.Reasoning != nil {
-		compReq.ReasoningEffort = apiReq.Reasoning.Effort
-	}
-	if len(compReq.Messages) == 0 {
-		common.ErrorResponse(c, http.StatusBadRequest, "input text is required", nil)
-		return
-	}
-	if err := prepareFunctionCallingRequest(compReq); err != nil {
-		common.ErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
-		return
-	}
-	result, err := runResponsesTextChat(c, compReq, apiReq.Stream)
+
+	resp, err := adapter.ExecuteResponses(c.Request.Context(), rawReq, platform.ExecutionOptions{
+		ToolStreamMode: platform.ToolStreamBufferAndRetry,
+		GinContext:     c,
+	}, emit)
 	if err != nil {
 		logx.WithContext(c.Request.Context()).Error(err.Error())
+		if apiReq.Stream && seq > 0 {
+			failed := responses.FailedEvent(responses.ResponseID(), apiReq.Model, time.Now().Unix(), "server_error", err.Error())
+			failed.SequenceNumber = seq
+			_, _ = c.Writer.WriteString(responses.SSE(failed))
+			_, _ = c.Writer.WriteString("data: [DONE]\n\n")
+			c.Writer.Flush()
+			return
+		}
 		common.ErrorResponse(c, upstreamErrorStatus(err), "", err.Error())
 		return
 	}
-	if result == nil {
+	if resp == nil {
 		return
 	}
-	if autoAffinity {
-		convAffinity.Save(affinityScope, originalMessages, result.ConversationId, result.MessageId)
-	}
-	if usage := buildResponseUsage(completions.CountMessagesTokens(originalMessages), result); usage != nil {
-		recordStoreAPIKeyUsage(c, usage.TotalTokens)
-	}
+	settleGatewayResponseUsage(c, responses.NormalizeModel(apiReq.Model), "/v1/responses", apiReq.Stream, resp, start, http.StatusOK)
 	if apiReq.Stream {
+		_, _ = c.Writer.WriteString("data: [DONE]\n\n")
+		c.Writer.Flush()
 		return
 	}
-	responseID := responses.ResponseID()
-	reasoningItem := func() []responses.OutputItem {
-		if result.Reasoning == "" {
-			return nil
-		}
-		return []responses.OutputItem{responses.ReasoningOutputItem("rs_"+responseID[len("resp_"):], result.Reasoning, "completed")}
-	}
-	if len(result.ToolCalls) > 0 {
-		items := reasoningItem()
-		if result.ToolContent != "" {
-			items = append(items, responses.TextOutputItem(responses.MessageID(), result.ToolContent, "completed"))
-		}
-		for _, toolCall := range result.ToolCalls {
-			items = append(items, responses.FunctionCallOutputItem(
-				responses.MessageID(),
-				toolCall.ID,
-				toolCall.Function.Name,
-				toolCall.Function.Arguments,
-				"completed",
-			))
-		}
-		completed := responses.CompletedEvent(responseID, compReq.Model, time.Now().Unix(), items).Response
-		attachResponseConversation(completed, result, completions.CountMessagesTokens(originalMessages))
-		c.JSON(http.StatusOK, completed)
-		return
-	}
-	output := reasoningItem()
-	output = append(output, responses.TextOutputItem(responses.MessageID(), result.Content, "completed"))
-	completed := responses.CompletedEvent(responseID, compReq.Model, time.Now().Unix(), output).Response
-	attachResponseConversation(completed, result, completions.CountMessagesTokens(originalMessages))
-	c.JSON(http.StatusOK, completed)
+	c.JSON(http.StatusOK, resp)
 }
 
 // attachResponseConversation 把上游 conversation_id / message_id / usage 写入响应，并缓存上下文映射。
@@ -183,3 +130,5 @@ func buildResponseUsage(inputTokens int, result *chatResult) *responses.Response
 	usage.OutputTokensDetails.ReasoningTokens = completions.CountTokens(result.Reasoning)
 	return usage
 }
+
+var _ = strings.TrimSpace
