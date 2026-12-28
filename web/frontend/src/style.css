@@ -1,0 +1,89 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    @apply bg-transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-gray-300/80 dark:bg-dark-700/80;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-gray-400 dark:bg-dark-600;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-primary-500/40 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-sm {
+    @apply rounded-lg px-3 py-1.5 text-xs font-medium;
+  }
+  .btn-primary {
+    @apply btn bg-gradient-to-r from-primary-500 to-primary-600 text-white shadow-sm hover:from-primary-600 hover:to-primary-700 active:scale-[0.99];
+  }
+  .btn-secondary {
+    @apply btn border border-gray-200 bg-white text-gray-700 shadow-sm hover:bg-gray-50 dark:border-dark-700 dark:bg-dark-800 dark:text-gray-200 dark:hover:bg-dark-700;
+  }
+  .btn-ghost {
+    @apply btn text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-dark-300 dark:hover:bg-dark-800 dark:hover:text-white;
+  }
+  .btn-danger {
+    @apply btn bg-rose-600 text-white shadow-sm hover:bg-rose-700 focus:ring-rose-500/40;
+  }
+  .btn-danger-soft {
+    @apply btn border border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-400 dark:hover:bg-rose-500/20;
+  }
+
+  .input {
+    @apply w-full rounded-xl border border-gray-200 bg-white px-3.5 py-2 text-sm text-gray-900 placeholder-gray-400 transition-colors focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-500 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-100 dark:placeholder-dark-500 dark:focus:border-primary-400 dark:disabled:bg-dark-800/60;
+  }
+  .input-label {
+    @apply mb-1.5 block text-xs font-medium text-gray-700 dark:text-dark-300;
+  }
+
+  .card {
+    @apply rounded-2xl border border-gray-200/80 bg-white shadow-sm dark:border-dark-800 dark:bg-dark-900;
+  }
+  .card-glass {
+    @apply border border-white/60 bg-white/85 shadow-glass backdrop-blur-xl dark:border-dark-700/70 dark:bg-dark-900/80 dark:shadow-glass-dark;
+  }
+
+  .sidebar {
+    @apply border-r border-gray-200/80 bg-white dark:border-dark-800 dark:bg-dark-900;
+  }
+  .sidebar-link {
+    @apply flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium text-gray-600 transition-all hover:bg-gray-100 hover:text-gray-900 dark:text-dark-300 dark:hover:bg-dark-800 dark:hover:text-white;
+  }
+  .sidebar-link-active {
+    @apply bg-primary-50 text-primary-700 shadow-sm dark:bg-primary-500/15 dark:text-primary-300;
+  }
+
+  .table-head {
+    @apply border-b border-gray-200/80 bg-gray-50/80 text-left text-xs font-semibold uppercase tracking-wider text-gray-500 dark:border-dark-800 dark:bg-dark-800/60 dark:text-dark-400;
+  }
+  .table-row {
+    @apply border-b border-gray-100 transition-colors hover:bg-gray-50/70 dark:border-dark-800/70 dark:hover:bg-dark-800/40;
+  }
+}
+
+.auth-mesh-grid {
+  background-size: 64px 64px;
+  background-image:
+    linear-gradient(to right, rgba(20, 184, 166, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(20, 184, 166, 0.08) 1px, transparent 1px);
+}
+.dark .auth-mesh-grid {
+  background-image:
+    linear-gradient(to right, rgba(45, 212, 191, 0.07) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(45, 212, 191, 0.07) 1px, transparent 1px);
+}
