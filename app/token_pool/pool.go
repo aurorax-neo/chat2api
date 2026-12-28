@@ -33,6 +33,8 @@ type AccessToken struct {
 	Token          string  `yaml:"token,omitempty"`
 	ExpiresAt      int64   `yaml:"expires_at,omitempty"`
 	RefreshToken   string  `yaml:"refresh_token,omitempty"`
+	SessionToken   string  `yaml:"session_token,omitempty"`
+	DeviceID       string  `yaml:"device_id,omitempty"`
 	AccountIndex   int     `yaml:"-"`
 	StoreAccountID int64   `yaml:"-"`
 	GroupID        int64   `yaml:"-"`
@@ -236,13 +238,13 @@ func (a *AccessTokenPool) AcquireForGroup(groupID int64) (*AccessToken, func()) 
 	return &cp, release
 }
 
-// GetRefreshableAccessTokenForGroup 返回指定分组中带 refresh_token 且未在冷却中的账号副本。
+// GetRefreshableAccessTokenForGroup 返回指定分组中带 refresh_token 或 session_token 且未在冷却中的账号副本。
 func (a *AccessTokenPool) GetRefreshableAccessTokenForGroup(groupID int64) *AccessToken {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := common.GetTimestampSecond(0)
 	for _, v := range a.AccessTokens {
-		if v == nil || !v.belongsToGroup(groupID) || strings.TrimSpace(v.RefreshToken) == "" {
+		if v == nil || !v.belongsToGroup(groupID) || (strings.TrimSpace(v.RefreshToken) == "" && strings.TrimSpace(v.SessionToken) == "") {
 			continue
 		}
 		if v.CanUseAt > now {
@@ -310,6 +312,35 @@ func (a *AccessTokenPool) UpdateAccountToken(accountIndex int, oldToken string, 
 		next.ExpiresAt = expiresAt
 		if strings.TrimSpace(refreshToken) != "" {
 			next.RefreshToken = strings.TrimSpace(refreshToken)
+		}
+		next.CanUseAt = 0
+		a.AccessTokens[i] = &next
+		cp := next
+		return &cp
+	}
+	return nil
+}
+
+func (a *AccessTokenPool) UpdateAccountSessionToken(accountIndex int, oldToken string, newToken string, expiresAt int64, sessionToken string) *AccessToken {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	newToken = "Bearer " + strings.TrimPrefix(strings.TrimSpace(newToken), "Bearer ")
+	for i, v := range a.AccessTokens {
+		if v == nil {
+			continue
+		}
+		matched := oldToken != "" && v.Token == oldToken
+		if !matched && accountIndex >= 0 && v.AccountIndex == accountIndex {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		next := *v
+		next.Token = newToken
+		next.ExpiresAt = expiresAt
+		if strings.TrimSpace(sessionToken) != "" {
+			next.SessionToken = strings.TrimSpace(sessionToken)
 		}
 		next.CanUseAt = 0
 		a.AccessTokens[i] = &next

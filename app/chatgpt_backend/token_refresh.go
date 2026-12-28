@@ -20,7 +20,7 @@ var tokenRefreshMu sync.Mutex
 
 // tokenNeedsRefresh 判断账号 token 是否已过期或进入提前刷新窗口。
 func tokenNeedsRefresh(token *token_pool.AccessToken) bool {
-	if token == nil || strings.TrimSpace(token.RefreshToken) == "" {
+	if token == nil || (strings.TrimSpace(token.RefreshToken) == "" && strings.TrimSpace(token.SessionToken) == "") {
 		return false
 	}
 	now := time.Now().Unix()
@@ -37,17 +37,20 @@ func isTokenAuthError(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "status=401") ||
+		strings.Contains(msg, "token_revoked") ||
 		strings.Contains(msg, "unauthorized_unknown") ||
 		strings.Contains(msg, "force login required")
 }
 
-// refreshPoolToken 使用账号的 refresh_token 续期，写回配置文件并更新内存账号池。
+// refreshPoolToken 使用账号的 refresh_token 或 session_token 续期，写回存储并更新内存账号池。
 func refreshPoolToken(token *token_pool.AccessToken) (*token_pool.AccessToken, error) {
 	if token == nil {
 		return nil, fmt.Errorf("nil access token")
 	}
-	if strings.TrimSpace(token.RefreshToken) == "" {
-		return nil, fmt.Errorf("account has no refresh token")
+	hasRT := strings.TrimSpace(token.RefreshToken) != ""
+	hasST := strings.TrimSpace(token.SessionToken) != ""
+	if !hasRT && !hasST {
+		return nil, fmt.Errorf("account has neither refresh_token nor session_token")
 	}
 
 	tokenRefreshMu.Lock()
@@ -60,6 +63,39 @@ func refreshPoolToken(token *token_pool.AccessToken) (*token_pool.AccessToken, e
 			current.Token != token.Token && !tokenNeedsRefresh(current) {
 			return current, nil
 		}
+	}
+
+	if !hasRT && hasST {
+		baseURL := strings.TrimRight(strings.TrimSpace(conf.GetApp().ChatGPTBaseUrl), "/")
+		res, err := RefreshAccessTokenViaSession(token.SessionToken, token.DeviceID, baseURL, refreshProxy(token), true)
+		if err != nil {
+			logx.WithContext(context.Background()).Errorf("refresh access token via session failed: %+v", err)
+			return nil, err
+		}
+		expiresAt := conf.ParseJWTExpiry(res.AccessToken)
+		if expiresAt <= 0 {
+			expiresAt = time.Now().Add(24 * time.Hour).Unix()
+		}
+		if token.StoreAccountID > 0 {
+			if st := store.Get(); st != nil {
+				_ = st.UpdateAccountSessionTokens(token.StoreAccountID, res.AccessToken, res.SessionToken, expiresAt)
+			}
+		}
+		if updated := pool.UpdateAccountSessionToken(token.AccountIndex, token.Token, res.AccessToken, expiresAt, res.SessionToken); updated != nil {
+			logx.WithContext(context.Background()).Infof("access token refreshed via session: account=%d expires_at=%s", token.AccountIndex, time.Unix(expiresAt, 0).Format("2006-01-02 15:04:05"))
+			return updated, nil
+		}
+		return &token_pool.AccessToken{
+			Token:          "Bearer " + res.AccessToken,
+			ExpiresAt:      expiresAt,
+			SessionToken:   res.SessionToken,
+			DeviceID:       token.DeviceID,
+			AccountIndex:   token.AccountIndex,
+			StoreAccountID: token.StoreAccountID,
+			Proxy:          token.Proxy,
+			PUID:           token.PUID,
+			TeamUserID:     token.TeamUserID,
+		}, nil
 	}
 
 	result, err := oauth.RefreshAccessToken(token.RefreshToken, refreshProxy(token))

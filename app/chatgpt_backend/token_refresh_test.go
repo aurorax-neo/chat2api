@@ -17,8 +17,11 @@ func TestTokenNeedsRefresh(t *testing.T) {
 		{"nil", nil, false},
 		{"no refresh token", &token_pool.AccessToken{ExpiresAt: now - 10}, false},
 		{"expired", &token_pool.AccessToken{ExpiresAt: now - 10, RefreshToken: "rt"}, true},
+		{"expired with session_token", &token_pool.AccessToken{ExpiresAt: now - 10, SessionToken: "st"}, true},
 		{"within lead window", &token_pool.AccessToken{ExpiresAt: now + 60, RefreshToken: "rt"}, true},
+		{"within lead window session_token", &token_pool.AccessToken{ExpiresAt: now + 60, SessionToken: "st"}, true},
 		{"fresh", &token_pool.AccessToken{ExpiresAt: now + 86400, RefreshToken: "rt"}, false},
+		{"fresh session_token", &token_pool.AccessToken{ExpiresAt: now + 86400, SessionToken: "st"}, false},
 	}
 	for _, tc := range cases {
 		if got := tokenNeedsRefresh(tc.token); got != tc.want {

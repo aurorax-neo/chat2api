@@ -39,6 +39,8 @@ func (s *Store) SyncPool() {
 			Token:          "Bearer " + a.AccessToken,
 			ExpiresAt:      expiresAt,
 			RefreshToken:   a.RefreshToken,
+			SessionToken:   a.SessionToken,
+			DeviceID:       strings.TrimSpace(a.Extra["device_id"]),
 			AccountIndex:   int(a.ID),
 			StoreAccountID: a.ID,
 			GroupID:        groupID,
@@ -56,6 +58,9 @@ func (s *Store) SyncPool() {
 func resolveTeam(a Account) string {
 	if v := strings.TrimSpace(a.TeamUserID); v != "" {
 		return v
+	}
+	if strings.EqualFold(strings.TrimSpace(a.Extra["structure"]), "personal") {
+		return ""
 	}
 	return strings.TrimSpace(a.AccountID)
 }

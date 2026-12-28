@@ -45,3 +45,48 @@ func TestSyncPoolBindsActiveProxyAndSkipsInactive(t *testing.T) {
 		t.Fatalf("expected disabled proxy to fallback to empty string, got %+v", meta2)
 	}
 }
+
+func TestSyncPoolPreservesDeviceIDSessionAndPersonalTeamRule(t *testing.T) {
+	st, err := InitAt(filepath.Join(t.TempDir(), "sync_meta.db"))
+	if err != nil {
+		t.Fatalf("InitAt: %v", err)
+	}
+	defer st.Close()
+
+	g1 := st.ListAllGroups()[0]
+	_, _ = st.CreateAccount(AccountInput{
+		Name:         "personal-free",
+		Platform:     PlatformChatGPT,
+		AccessToken:  "tok-personal",
+		SessionToken: "sess-personal",
+		AccountID:    "acc-personal-uuid",
+		GroupIDs:     []int64{g1.ID},
+		Extra:        map[string]string{"structure": "personal", "device_id": "dev-sync-1"},
+	})
+	_, _ = st.CreateAccount(AccountInput{
+		Name:       "team-ws",
+		Platform:   PlatformChatGPT,
+		AccessToken: "tok-team",
+		AccountID:  "acc-team-uuid",
+		TeamUserID: "acc-team-uuid",
+		GroupIDs:   []int64{g1.ID},
+		Extra:      map[string]string{"structure": "workspace"},
+	})
+
+	st.SyncPool()
+	pool := token_pool.GetAccessTokenPool()
+	personal := pool.FindByToken("Bearer tok-personal")
+	if personal == nil {
+		t.Fatalf("personal account not synced")
+	}
+	if personal.TeamUserID != "" {
+		t.Fatalf("personal account must not inherit AccountID as TeamUserID, got %q", personal.TeamUserID)
+	}
+	if personal.DeviceID != "dev-sync-1" || personal.SessionToken != "sess-personal" {
+		t.Fatalf("expected device_id and session_token synced to pool, got device=%q session=%q", personal.DeviceID, personal.SessionToken)
+	}
+	team := pool.FindByToken("Bearer tok-team")
+	if team == nil || team.TeamUserID != "acc-team-uuid" {
+		t.Fatalf("expected workspace TeamUserID synced, got %+v", team)
+	}
+}

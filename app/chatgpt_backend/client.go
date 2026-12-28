@@ -199,6 +199,9 @@ func applyAccountMeta(c *Client, meta *token_pool.AccessToken) {
 	if c == nil || meta == nil {
 		return
 	}
+	if dev := strings.TrimSpace(meta.DeviceID); dev != "" {
+		c.DeviceID = dev
+	}
 	if puid := strings.TrimSpace(meta.PUID); puid != "" {
 		c.PUID = puid
 	}
@@ -252,7 +255,7 @@ func (c *Client) Headers(url string) (tls_client_httpi.Headers, tls_client_httpi
 	}
 
 	cookies := append(tls_client_httpi.Cookies{}, c.Cookies...)
-	if c.AccAuth == "" && c.DeviceID != "" {
+	if c.DeviceID != "" {
 		cookies = cookies.Append(&http.Cookie{Name: "oai-did", Value: c.DeviceID})
 	}
 	if strings.TrimSpace(c.PUID) != "" {

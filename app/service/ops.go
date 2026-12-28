@@ -93,7 +93,7 @@ func monitorCredentials(st *store.Store, m *store.Monitor, kind string) *platfor
 	return nil
 }
 
-// checkChatGPTMonitor 通过 /backend-api/me 检查账号 token 是否有效。
+// checkChatGPTMonitor 通过浏览器一致请求头检查 ChatGPT 账号 token 是否有效。
 func checkChatGPTMonitor(st *store.Store, m *store.Monitor) (bool, string) {
 	creds := monitorCredentials(st, m, string(platform.ChatGPT))
 	if creds == nil {
@@ -101,7 +101,10 @@ func checkChatGPTMonitor(st *store.Store, m *store.Monitor) (bool, string) {
 	}
 	// 构造轻量 client（不跑 sentinel）
 	appConf := conf.GetApp()
-	baseURL := strings.TrimRight(strings.TrimSpace(appConf.ChatGPTBaseUrl), "/")
+	baseURL := strings.TrimRight(strings.TrimSpace(creds.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(appConf.ChatGPTBaseUrl), "/")
+	}
 	if baseURL == "" {
 		baseURL = "https://chatgpt.com"
 	}
@@ -109,7 +112,14 @@ func checkChatGPTMonitor(st *store.Store, m *store.Monitor) (bool, string) {
 	if proxy == "" {
 		proxy = strings.TrimSpace(appConf.Proxy)
 	}
-	ok, err := chatgpt_backend.ProbeAccount(creds.AccessToken, baseURL, proxy)
+	ok, err := chatgpt_backend.ProbeAccountWithOptions(creds.AccessToken, chatgpt_backend.ProbeOptions{
+		BaseURL:    baseURL,
+		Proxy:      proxy,
+		DeviceID:   strings.TrimSpace(creds.Extra["device_id"]),
+		TeamUserID: strings.TrimSpace(creds.TeamUserID),
+		PUID:       strings.TrimSpace(creds.PUID),
+		Locale:     strings.TrimSpace(creds.Extra["locale"]),
+	})
 	if err != nil {
 		return false, err.Error()
 	}

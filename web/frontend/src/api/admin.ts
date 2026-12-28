@@ -81,7 +81,7 @@ export const adminApi = {
     http.put<Account>(`/api/v1/admin/accounts/${id}`, payload),
   deleteAccount: (id: number) => http.delete<{ deleted: boolean }>(`/api/v1/admin/accounts/${id}`),
   testAccount: (id: number) =>
-    http.post<{ ok: boolean; latency_ms: number; error: string; account: Account }>(`/api/v1/admin/accounts/${id}/test`),
+    http.post<{ ok: boolean; refreshed?: boolean; latency_ms: number; error: string; account: Account }>(`/api/v1/admin/accounts/${id}/test`),
   refreshAccount: (id: number) => http.post<Account>(`/api/v1/admin/accounts/${id}/refresh`),
   clearAccountError: (id: number) => http.post<Account>(`/api/v1/admin/accounts/${id}/clear-error`),
   clearAccountRateLimit: (id: number) => http.post<Account>(`/api/v1/admin/accounts/${id}/clear-rate-limit`),

@@ -6,6 +6,7 @@ import (
 	"chat2api/app/oauth"
 	"chat2api/app/platform"
 	"chat2api/app/store"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -576,8 +577,49 @@ func V1AdminTestAccount(c *gin.Context) {
 	if proxyURL == "" {
 		proxyURL = strings.TrimSpace(appConf.Proxy)
 	}
+	probeOpts := chatgpt_backend.ProbeOptions{
+		BaseURL:    baseURL,
+		Proxy:      proxyURL,
+		DeviceID:   strings.TrimSpace(acc.Extra["device_id"]),
+		TeamUserID: strings.TrimSpace(acc.TeamUserID),
+		PUID:       strings.TrimSpace(acc.PUID),
+		Locale:     strings.TrimSpace(acc.Extra["locale"]),
+	}
 	start := time.Now()
-	probeOK, probeErr := chatgpt_backend.ProbeAccount(acc.AccessToken, baseURL, proxyURL)
+	probeOK, probeErr := chatgpt_backend.ProbeAccountWithOptions(acc.AccessToken, probeOpts)
+	refreshed := false
+	var perr *chatgpt_backend.ProbeError
+	if errors.As(probeErr, &perr) && perr.IsAuthError() {
+		// 401 时若配置了 refresh_token 或 session_token，自动尝试续期并复测一次。
+		if strings.TrimSpace(acc.RefreshToken) != "" {
+			if res, rerr := oauth.RefreshAccessToken(acc.RefreshToken, proxyURL); rerr == nil {
+				newAccess := strings.TrimPrefix(strings.TrimSpace(res.AccessToken), "Bearer ")
+				if newAccess != "" && newAccess != acc.AccessToken {
+					exp := conf.ParseJWTExpiry(newAccess)
+					if exp <= 0 && res.ExpiresIn > 0 {
+						exp = time.Now().Unix() + res.ExpiresIn
+					}
+					nextRT := strings.TrimSpace(res.RefreshToken)
+					if nextRT == "" {
+						nextRT = acc.RefreshToken
+					}
+					_ = st.UpdateAccountTokens(id, newAccess, nextRT, res.IDToken, exp)
+					probeOK, probeErr = chatgpt_backend.ProbeAccountWithOptions(newAccess, probeOpts)
+					refreshed = probeOK && probeErr == nil
+				}
+			}
+		} else if strings.TrimSpace(acc.SessionToken) != "" {
+			if newAccess, nextSession, exp, rerr := refreshChatGPTAccountViaSession(acc, baseURL, proxyURL, true); rerr == nil {
+				if newAccess != "" && newAccess != acc.AccessToken {
+					_ = st.UpdateAccountSessionTokens(id, newAccess, nextSession, exp)
+					probeOK, probeErr = chatgpt_backend.ProbeAccountWithOptions(newAccess, probeOpts)
+					refreshed = probeOK && probeErr == nil
+				}
+			} else if rerr != nil {
+				probeErr = fmt.Errorf("%v; %v", probeErr, rerr)
+			}
+		}
+	}
 	latency := time.Since(start).Milliseconds()
 	errMsg := ""
 	if probeErr != nil {
@@ -590,9 +632,10 @@ func V1AdminTestAccount(c *gin.Context) {
 		_, _ = st.ClearAccountError(id)
 	}
 	updated := st.GetAccount(id)
-	recordAdminAudit(c, "account.test", acc.Name, fmt.Sprintf("ok=%v latency_ms=%d err=%s", probeOK && probeErr == nil, latency, errMsg))
+	recordAdminAudit(c, "account.test", acc.Name, fmt.Sprintf("ok=%v refreshed=%v latency_ms=%d err=%s", probeOK && probeErr == nil, refreshed, latency, errMsg))
 	RespSuccess(c, gin.H{
 		"ok":         probeOK && probeErr == nil,
+		"refreshed":  refreshed,
 		"latency_ms": latency,
 		"error":      errMsg,
 		"account":    toAdminAccountView(updated),
@@ -622,7 +665,7 @@ func V1AdminRefreshAccount(c *gin.Context) {
 			RespError(c, http.StatusBadRequest, "account has neither refresh_token nor session_token configured")
 			return
 		}
-		access, nextSession, exp, err := refreshChatGPTAccountViaSession(acc, acc.BaseURL, proxyURL)
+		access, nextSession, exp, err := refreshChatGPTAccountViaSession(acc, acc.BaseURL, proxyURL, true)
 		if err != nil {
 			st.SetAccountError(id, err.Error())
 			RespError(c, http.StatusBadGateway, "session refresh failed: "+err.Error())

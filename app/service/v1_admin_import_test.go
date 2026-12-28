@@ -41,7 +41,8 @@ func TestParseChatGPTSessionJSON(t *testing.T) {
 		"user": {"id": "user-1", "email": "alice@example.com", "name": "Alice"},
 		"authProvider": "openai",
 		"expires": "2027-03-28T02:58:16.562Z",
-		"sessionToken": "sess-token-personal-xyz"
+		"sessionToken": "sess-token-personal-xyz",
+		"statsigContext": {"locale": "zh-CN", "deviceId": "dev-orig-9999", "country": "SG"}
 	}`, jwt1)
 
 	inputs, err := ParseChatGPTSessionJSON(rawPersonal)
@@ -69,6 +70,9 @@ func TestParseChatGPTSessionJSON(t *testing.T) {
 	}
 	if in.Extra["plan_type"] != "plus" || in.Extra["structure"] != "personal" {
 		t.Fatalf("unexpected extra metadata: %+v", in.Extra)
+	}
+	if in.Extra["device_id"] != "dev-orig-9999" || in.Extra["locale"] != "zh-CN" || in.Extra["country"] != "SG" {
+		t.Fatalf("expected statsigContext device_id/locale/country preserved in Extra, got %+v", in.Extra)
 	}
 
 	// Workspace / team session should populate TeamUserID
@@ -204,5 +208,114 @@ func TestAdminRefreshAccountViaSessionToken(t *testing.T) {
 	updated := st.GetAccount(acc.ID)
 	if updated.AccessToken != freshJWT || updated.SessionToken != "sess-cookie-rotated" {
 		t.Fatalf("expected refreshed token and rotated sessionToken, got at=%q st=%q", updated.AccessToken, updated.SessionToken)
+	}
+}
+
+func TestAdminRefreshAccountViaSessionDetectsRefreshAccessTokenError(t *testing.T) {
+	r, st, token := setupAdminTestRouter(t)
+
+	var gotRefreshParam string
+	var gotDeviceCookie string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gotRefreshParam = req.URL.Query().Get("refresh")
+		if c, err := req.Cookie("oai-did"); err == nil {
+			gotDeviceCookie = c.Value
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// OpenAI returns HTTP 200 with error="RefreshAccessTokenError" and old dead accessToken!
+		_, _ = w.Write([]byte(`{"accessToken":"old-revoked-token","error":"RefreshAccessTokenError"}`))
+	}))
+	defer srv.Close()
+
+	acc, err := st.CreateAccount(store.AccountInput{
+		Name:         "revoked-sess",
+		Platform:     store.PlatformChatGPT,
+		AccessToken:  "old-revoked-token",
+		SessionToken: "sess-revoked-cookie",
+		BaseURL:      srv.URL,
+		Extra:        map[string]string{"device_id": "dev-cookie-77"},
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	w := doJSONReq(r, http.MethodPost, fmt.Sprintf("/api/v1/admin/accounts/%d/refresh", acc.ID), token, nil)
+	if w.Code == http.StatusOK {
+		t.Fatalf("expected RefreshAccessTokenError to fail refresh, got 200: %s", w.Body.String())
+	}
+	if gotRefreshParam != "true" {
+		t.Fatalf("expected refresh=true query param on explicit session refresh, got %q", gotRefreshParam)
+	}
+	if gotDeviceCookie != "dev-cookie-77" {
+		t.Fatalf("expected oai-did cookie dev-cookie-77, got %q", gotDeviceCookie)
+	}
+	if !strings.Contains(w.Body.String(), "RefreshAccessTokenError") {
+		t.Fatalf("expected RefreshAccessTokenError in response body, got %s", w.Body.String())
+	}
+}
+
+func TestAdminTestAccount_AutoRefreshesSessionOn401(t *testing.T) {
+	r, st, token := setupAdminTestRouter(t)
+
+	freshExp := time.Now().Add(48 * time.Hour).Unix()
+	freshJWT := makeSyntheticChatGPTJWT("auto@example.com", "acc-auto-1", "free", freshExp)
+
+	probeCalls := 0
+	refreshCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/backend-api/models":
+			probeCalls++
+			if req.Header.Get("Authorization") == "Bearer "+freshJWT {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"models":[{"slug":"auto"}]}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"token_expired","message":"Access token expired"}}`))
+		case "/api/auth/session":
+			refreshCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"accessToken":%q,"sessionToken":"sess-rotated-2"}`, freshJWT)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	acc, err := st.CreateAccount(store.AccountInput{
+		Name:         "auto-refresh-acc",
+		Platform:     store.PlatformChatGPT,
+		AccessToken:  "stale-access-token",
+		SessionToken: "live-session-cookie",
+		BaseURL:      srv.URL,
+		Extra:        map[string]string{"device_id": "dev-auto-1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	w := doJSONReq(r, http.MethodPost, fmt.Sprintf("/api/v1/admin/accounts/%d/test", acc.ID), token, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("test endpoint HTTP error: %d %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Data struct {
+			OK        bool   `json:"ok"`
+			Refreshed bool   `json:"refreshed"`
+			Error     string `json:"error"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if !resp.Data.OK || !resp.Data.Refreshed {
+		t.Fatalf("expected auto-refresh + re-probe ok=true refreshed=true, got %+v raw=%s", resp.Data, w.Body.String())
+	}
+	if probeCalls != 2 || refreshCalls != 1 {
+		t.Fatalf("expected 2 probes and 1 refresh, got probes=%d refreshes=%d", probeCalls, refreshCalls)
+	}
+	updated := st.GetAccount(acc.ID)
+	if updated.AccessToken != freshJWT || updated.SessionToken != "sess-rotated-2" || updated.Status != store.StatusActive {
+		t.Fatalf("expected persisted refreshed credentials and active status, got %+v", updated)
 	}
 }

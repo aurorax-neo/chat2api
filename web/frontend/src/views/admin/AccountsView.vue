@@ -776,7 +776,11 @@ async function testAcc(a: Account) {
   try {
     const res = await adminApi.testAccount(a.id)
     if (res.ok) {
-      toast.success(`账号「${a.name}」测活正常 (${res.latency_ms}ms)`)
+      toast.success(
+        res.refreshed
+          ? `账号「${a.name}」已自动续期且测活正常 (${res.latency_ms}ms)`
+          : `账号「${a.name}」测活正常 (${res.latency_ms}ms)`,
+      )
     } else {
       toast.error(`账号「${a.name}」测活失败：${res.error}`)
     }
