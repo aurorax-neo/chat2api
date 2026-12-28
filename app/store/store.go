@@ -34,21 +34,6 @@ type Store struct {
 	path   string
 	db     *sql.DB
 	onSync func()
-
-	// Temporary legacy snapshot holder used only by billing.go/ops.go until Task 2 replaces them.
-	data *Data
-}
-
-type Data struct {
-	NextID          int64
-	Plans           []*Plan
-	Subscriptions   []*Subscription
-	Orders          []*Order
-	RedeemCodes     []*RedeemCode
-	Monitors        []*Monitor
-	ModerationRules []*ModerationRule
-	UsageLogs       []*UsageLog
-	Users           []*User
 }
 
 var (
@@ -90,7 +75,7 @@ func Init(ctx context.Context) (*Store, error) {
 }
 
 func InitAt(path string) (*Store, error) {
-	s := &Store{path: path, data: &Data{}}
+	s := &Store{path: path}
 	if err := s.openDB(); err != nil {
 		return nil, err
 	}
@@ -345,32 +330,3 @@ func ProxyForAccount(s *Store, a *Account) string {
 }
 
 func UniqueID() string { return common.RandomHexadecimalString() }
-
-// ─── Temporary helpers for legacy billing.go / ops.go until Task 2 replaces them ───
-
-func (s *Store) queryRows(query string, scan func(rows *sql.Rows) error) error {
-	rows, err := s.db.Query(query)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		if err := scan(rows); err != nil {
-			return err
-		}
-	}
-	return rows.Err()
-}
-
-func (s *Store) nextIDLocked() int64 {
-	s.data.NextID++
-	return s.data.NextID
-}
-
-func (s *Store) saveLocked() error {
-	return nil
-}
-
-func (s *Store) groupExistsLocked(id int64) bool {
-	return s.GetGroup(id) != nil
-}
