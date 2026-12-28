@@ -111,9 +111,8 @@
               v-for="p in platforms"
               :key="p.kind"
               :value="p.kind"
-              :disabled="!p.enabled"
             >
-              {{ p.display_name }}{{ p.enabled ? '（已启用）' : ' — 预留扩展口子（即将支持）' }}
+              {{ p.display_name }}
             </option>
           </select>
         </div>
@@ -369,6 +368,6 @@ async function confirmDelete() {
 
 onMounted(async () => {
   const [p] = await Promise.all([adminApi.getPlatforms(), load(1)])
-  platforms.value = p
+  platforms.value = p.filter((item) => item.enabled)
 })
 </script>

@@ -160,8 +160,8 @@
         <div>
           <label class="input-label">平台 *</label>
           <select v-model="form.platform" class="input">
-            <option v-for="p in platforms" :key="p.kind" :value="p.kind" :disabled="!p.enabled">
-              {{ p.display_name }}{{ p.enabled ? '' : '（预留禁用）' }}
+            <option v-for="p in platforms" :key="p.kind" :value="p.kind">
+              {{ p.display_name }}
             </option>
           </select>
         </div>
@@ -562,6 +562,6 @@ onMounted(async () => {
   ])
   allGroups.value = g
   allProxies.value = pr
-  platforms.value = pl
+  platforms.value = pl.filter((item) => item.enabled)
 })
 </script>

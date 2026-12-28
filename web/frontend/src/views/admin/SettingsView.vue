@@ -287,7 +287,7 @@ async function load() {
   const [cfg, plats] = await Promise.all([adminApi.getSettings(), adminApi.getPlatforms()])
   Object.assign(form, cfg)
   suffixWhitelistText.value = (cfg.registration_email_suffix_whitelist || []).join(', ')
-  platforms.value = plats
+  platforms.value = plats.filter((item) => item.enabled)
 }
 
 async function save() {
