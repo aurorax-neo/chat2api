@@ -46,7 +46,7 @@ func (m *mockChatGPTAdapter) ExecuteResponses(ctx context.Context, rawReq []byte
 
 	respID := "resp_mock_1"
 	created := int64(1700000000)
-	usage := &responses.ResponseUsage{InputTokens: 15, OutputTokens: 25, TotalTokens: 45}
+	usage := &responses.ResponseUsage{InputTokens: 15, OutputTokens: 25, TotalTokens: 40}
 	usage.OutputTokensDetails.ReasoningTokens = 5
 
 	output := []responses.OutputItem{

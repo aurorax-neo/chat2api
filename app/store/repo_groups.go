@@ -148,7 +148,7 @@ func (s *Store) ListAvailableGroupsForUser(userID int64) []*Group {
 			continue
 		}
 		if g.SubscriptionType == SubTypeSubscription {
-			if subSet[g.ID] || u.Role == RoleAdmin {
+			if subSet[g.ID] {
 				out = append(out, g)
 			}
 			continue

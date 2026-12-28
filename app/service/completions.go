@@ -114,12 +114,17 @@ func Completions(c *gin.Context) {
 func runChatCompletionConversation(c *gin.Context, apiReq *completions.ApiReq, chatReq *chat.Request) (*chatResult, error) {
 	response, backend, err := sendChatRequest(c, chatReq)
 	if backend != nil {
+		setGatewayAccountID(c, backend.StoreAccountID)
 		defer backend.Release()
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer response.Body.Close()
+	defer func() {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+	}()
 	if backend == nil {
 		return nil, fmt.Errorf("backend client is nil")
 	}
@@ -188,9 +193,8 @@ func runChatCompletionConversation(c *gin.Context, apiReq *completions.ApiReq, c
 		if err != nil {
 			return aggregated, err
 		}
-		response.Body.Close()
+		_ = response.Body.Close()
 		response = nextResp
-		defer response.Body.Close()
 		if handleResponseError(c, response, backend.AccAuth) {
 			return aggregated, nil
 		}

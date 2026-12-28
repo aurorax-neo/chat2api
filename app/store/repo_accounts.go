@@ -380,10 +380,10 @@ func (s *Store) UpdateAccount(id int64, upd AccountUpdate) (*Account, error) {
 			}
 		}
 	}
-	if upd.RefreshToken != nil {
+	if upd.RefreshToken != nil && strings.TrimSpace(*upd.RefreshToken) != "" {
 		a.RefreshToken = strings.TrimSpace(*upd.RefreshToken)
 	}
-	if upd.IDToken != nil {
+	if upd.IDToken != nil && strings.TrimSpace(*upd.IDToken) != "" {
 		a.IDToken = strings.TrimSpace(*upd.IDToken)
 	}
 	if upd.AccountID != nil {

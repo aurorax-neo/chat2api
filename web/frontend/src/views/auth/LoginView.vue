@@ -52,6 +52,7 @@
 
       <TurnstileWidget
         v-if="appStore.publicSettings.turnstile_enabled && appStore.publicSettings.turnstile_site_key"
+        ref="turnstileRef"
         :site-key="appStore.publicSettings.turnstile_site_key"
         @verify="(t) => (turnstileToken = t)"
         @expire="() => (turnstileToken = '')"
@@ -99,6 +100,7 @@ const toast = useToastStore()
 const email = ref('')
 const password = ref('')
 const showPassword = ref(false)
+const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
 const turnstileToken = ref('')
 const submitting = ref(false)
 const errorMsg = ref('')
@@ -117,14 +119,20 @@ async function handleSubmit() {
   try {
     const user = await authStore.login(email.value, password.value, turnstileToken.value || undefined)
     toast.success(`欢迎回来，${user.username || user.email}`)
-    const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
-      ? route.query.redirect
+    const rawRedirect = typeof route.query.redirect === 'string' ? route.query.redirect : ''
+    const isSafeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
+    const redirect = isSafeRedirect
+      ? rawRedirect
       : user.role === 'admin'
         ? '/admin/dashboard'
         : '/dashboard'
     void router.replace(redirect)
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '登录失败，请检查邮箱和密码'
+    if (appStore.publicSettings.turnstile_enabled) {
+      turnstileToken.value = ''
+      turnstileRef.value?.reset()
+    }
   } finally {
     submitting.value = false
   }

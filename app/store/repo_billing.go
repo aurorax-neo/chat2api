@@ -946,12 +946,17 @@ func (s *Store) SettleRequestUsage(in UsageSettlementInput) (*UsageLog, error) {
 	if in.ImageCount > 0 && cfg.ImagePriceUSD > 0 {
 		costUSD += float64(in.ImageCount) * cfg.ImagePriceUSD * rate
 	}
+	// 按 OpenAI Responses API 语义，OutputTokens 已包含 ReasoningTokens，不得重复计费。
+	effectiveOut := in.OutputTokens
+	if effectiveOut < in.ReasoningTokens {
+		effectiveOut = in.ReasoningTokens
+	}
 	if cfg.DefaultInputPricePer1M > 0 || cfg.DefaultOutputPricePer1M > 0 {
-		tokenCost := (float64(in.InputTokens)*cfg.DefaultInputPricePer1M + float64(in.OutputTokens+in.ReasoningTokens)*cfg.DefaultOutputPricePer1M) / 1_000_000.0
+		tokenCost := (float64(in.InputTokens)*cfg.DefaultInputPricePer1M + float64(effectiveOut)*cfg.DefaultOutputPricePer1M) / 1_000_000.0
 		costUSD += tokenCost * rate
 	}
 	costUSD = math.Round(costUSD*1_000_000) / 1_000_000
-	totalTokens := in.InputTokens + in.OutputTokens + in.ReasoningTokens
+	totalTokens := in.InputTokens + effectiveOut
 	if totalTokens < 0 {
 		totalTokens = 0
 	}

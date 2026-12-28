@@ -176,16 +176,43 @@ func V1UserUpdateKey(c *gin.Context) {
 		RespError(c, http.StatusNotFound, "api key not found")
 		return
 	}
-	var upd store.APIKeyUpdate
-	if err := c.ShouldBindJSON(&upd); err != nil {
+	// 用户自助更新禁止重置已消耗额度和 Token（仅管理员允许 reset_quota/reset_usage）。
+	var req struct {
+		Name        *string    `json:"name"`
+		GroupID     *int64     `json:"group_id"`
+		Status      *string    `json:"status"`
+		IPWhitelist *[]string  `json:"ip_whitelist"`
+		IPBlacklist *[]string  `json:"ip_blacklist"`
+		Quota       *float64   `json:"quota"`
+		QuotaTokens *int64     `json:"quota_tokens"`
+		RateLimit5h *float64   `json:"rate_limit_5h"`
+		RateLimit1d *float64   `json:"rate_limit_1d"`
+		RateLimit7d *float64   `json:"rate_limit_7d"`
+		ExpiresAt   *time.Time `json:"expires_at"`
+		ClearExpiry *bool      `json:"clear_expiry"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		RespError(c, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if upd.GroupID != nil && !userCanUseGroup(st, u.ID, *upd.GroupID) {
+	if req.GroupID != nil && !userCanUseGroup(st, u.ID, *req.GroupID) {
 		RespError(c, http.StatusForbidden, "you do not have access to this group")
 		return
 	}
-	updated, err := st.UpdateAPIKey(id, upd)
+	updated, err := st.UpdateAPIKey(id, store.APIKeyUpdate{
+		Name:        req.Name,
+		GroupID:     req.GroupID,
+		Status:      req.Status,
+		IPWhitelist: req.IPWhitelist,
+		IPBlacklist: req.IPBlacklist,
+		Quota:       req.Quota,
+		QuotaTokens: req.QuotaTokens,
+		RateLimit5h: req.RateLimit5h,
+		RateLimit1d: req.RateLimit1d,
+		RateLimit7d: req.RateLimit7d,
+		ExpiresAt:   req.ExpiresAt,
+		ClearExpiry: req.ClearExpiry,
+	})
 	if err != nil {
 		RespStoreError(c, err)
 		return

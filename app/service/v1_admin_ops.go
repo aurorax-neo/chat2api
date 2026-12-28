@@ -688,11 +688,21 @@ func V1AdminTestSMTP(c *gin.Context) {
 			to = u.Email
 		}
 	}
-	if to == "" || !strings.Contains(to, "@") {
+	to, err := auth.ValidateEmail(to)
+	if err != nil {
 		RespError(c, http.StatusBadRequest, "valid recipient email is required")
 		return
 	}
-	cfg := st.GetSystemSettings()
+	saved := st.GetSystemSettings()
+	cfg := saved
+	hostChanged := strings.TrimSpace(req.SMTPHost) != "" && !strings.EqualFold(strings.TrimSpace(req.SMTPHost), strings.TrimSpace(saved.SMTPHost))
+	portChanged := req.SMTPPort > 0 && req.SMTPPort != saved.SMTPPort
+	userChanged := strings.TrimSpace(req.SMTPUsername) != "" && strings.TrimSpace(req.SMTPUsername) != strings.TrimSpace(saved.SMTPUsername)
+	tlsDowngraded := req.SMTPUseTLS != nil && saved.SMTPUseTLS && !*req.SMTPUseTLS
+	if strings.TrimSpace(req.SMTPPassword) == "" && strings.TrimSpace(saved.SMTPPassword) != "" && (hostChanged || portChanged || userChanged || tlsDowngraded) {
+		RespError(c, http.StatusBadRequest, "smtp_password is required when changing SMTP host, port, username, or disabling TLS")
+		return
+	}
 	if strings.TrimSpace(req.SMTPHost) != "" {
 		cfg.SMTPHost = strings.TrimSpace(req.SMTPHost)
 	}

@@ -6,13 +6,10 @@ import (
 	"chat2api/app/chatgpt_backend"
 	"chat2api/app/common"
 	"chat2api/app/types/responses"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -53,13 +50,24 @@ func runCodexImageResponses(c *gin.Context, apiReq *responses.ApiReq) error {
 		Stream:            true,
 		ParallelToolCalls: false,
 	}
-	resp, accessToken, err := sendCodexResponsesRequest(c, payload)
+	resp, accessToken, backend, err := sendCodexResponsesRequestWithBackend(c, payload)
 	if err != nil {
+		if backend != nil {
+			backend.Release()
+		}
 		return runConversationImageResponses(c, apiReq, prompt, images, tool)
+	}
+	if backend != nil {
+		setGatewayAccountID(c, backend.StoreAccountID)
+		defer backend.Release()
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			_ = resp.Body.Close()
+			if backend != nil {
+				backend.Release()
+			}
 			return runConversationImageResponses(c, apiReq, prompt, images, tool)
 		}
 		if handleResponseError(c, resp, accessToken) {
@@ -71,6 +79,10 @@ func runCodexImageResponses(c *gin.Context, apiReq *responses.ApiReq) error {
 	}
 	completed, err := collectCodexResponse(resp.Body)
 	if err != nil {
+		_ = resp.Body.Close()
+		if backend != nil {
+			backend.Release()
+		}
 		return runConversationImageResponses(c, apiReq, prompt, images, tool)
 	}
 	c.JSON(http.StatusOK, completed)
@@ -135,26 +147,32 @@ func responsesOutputFromCompleted(completed map[string]interface{}, prompt strin
 	return output
 }
 
-func sendCodexResponsesRequest(c *gin.Context, payload codexResponsesPayload) (*http.Response, string, error) {
+func sendCodexResponsesRequestWithBackend(c *gin.Context, payload codexResponsesPayload) (*http.Response, string, *chatgpt_backend.Client, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	backend, err := chatgpt_backend.NewWithContext(c.Request.Context(), c.Request.Header.Get("Authorization"), chatgpt_backend.Retry())
 	if err != nil {
-		return nil, "", err
+		if backend != nil {
+			backend.Release()
+		}
+		return nil, "", nil, err
 	}
 	url := backend.BaseURL + "/backend-api/codex/responses"
 	headers, cookies := backend.Headers(url)
 	headers.Set("content-type", "application/json")
 	if backend.AccAuth == "" {
-		return nil, backend.AccAuth, fmt.Errorf("codex responses endpoint requires access token auth")
+		backend.Release()
+		return nil, "", nil, fmt.Errorf("codex responses endpoint requires access token auth")
 	}
 	resp, err := backend.HTTP.Request(tls_client_httpi.POST, url, headers, cookies, bytes.NewBuffer(body))
 	if err != nil {
-		return nil, backend.AccAuth, fmt.Errorf("upstream codex responses request failed: %w", err)
+		accAuth := backend.AccAuth
+		backend.Release()
+		return nil, accAuth, nil, fmt.Errorf("upstream codex responses request failed: %w", err)
 	}
-	return resp, backend.AccAuth, nil
+	return resp, backend.AccAuth, backend, nil
 }
 
 func streamCodexResponses(c *gin.Context, resp *http.Response) error {
@@ -331,13 +349,8 @@ func codexImageInput(prompt string, images []string) []map[string]interface{} {
 
 func normalizeImageDataURL(value string) string {
 	value = strings.TrimSpace(value)
-	if strings.HasPrefix(value, "data:image/") {
+	if strings.HasPrefix(value, "data:image/") || strings.HasPrefix(value, "https://") || strings.HasPrefix(value, "http://") {
 		return value
-	}
-	if value != "" && len(value) < 512 && !strings.ContainsAny(value, "\r\n") {
-		if data, err := os.ReadFile(filepath.Clean(value)); err == nil && len(data) > 0 {
-			return "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
-		}
 	}
 	return "data:image/png;base64," + value
 }

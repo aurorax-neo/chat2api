@@ -44,6 +44,9 @@ func TestWebUISPAAndSecurityBoundaries(t *testing.T) {
 		if !strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "application/json") {
 			t.Fatalf("%s %s: expected application/json, got %q", tc.method, tc.path, w.Header().Get("Content-Type"))
 		}
+		if strings.HasPrefix(tc.path, "/v1/") && !strings.Contains(w.Body.String(), `"error"`) {
+			t.Fatalf("%s %s: expected OpenAI error envelope with \"error\" field, got %s", tc.method, tc.path, w.Body.String())
+		}
 	}
 
 	// 3. Path traversal under /assets/ returns 404

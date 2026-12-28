@@ -210,6 +210,10 @@ func collectConversationImageResponse(c *gin.Context, prompt string, images []st
 	}
 	chatReq := imageConversationRequest(prompt, images, tool)
 	resp, backend, err := sendChatRequest(c, chatReq)
+	if backend != nil {
+		setGatewayAccountID(c, backend.StoreAccountID)
+		defer backend.Release()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -225,6 +229,10 @@ func collectAuroraConversationImageResponse(c *gin.Context, prompt string, tool 
 	// 与普通对话共用 2026-12 线上协议（conversation/init + prepare + 新 WireBody + 新请求头）。
 	chatReq := imageConversationRequest(prompt, nil, tool)
 	resp, backend, err := sendChatRequest(c, chatReq)
+	if backend != nil {
+		setGatewayAccountID(c, backend.StoreAccountID)
+		defer backend.Release()
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -32,10 +32,11 @@ func generateSixDigitCode() string {
 }
 
 func GenerateAndSendVerifyCode(st *store.Store, email, purpose string) (int, error) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" || !strings.Contains(email, "@") {
-		return 0, fmt.Errorf("invalid email address")
+	cleanEmail, err := ValidateEmail(email)
+	if err != nil {
+		return 0, err
 	}
+	email = cleanEmail
 	if last := st.LastVerifyCodeTime(email, purpose); !last.IsZero() {
 		if elapsed := time.Since(last); elapsed < verifyCodeCooldown {
 			rem := int((verifyCodeCooldown - elapsed).Seconds()) + 1

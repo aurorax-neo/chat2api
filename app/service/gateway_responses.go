@@ -174,6 +174,7 @@ func executeChatGPTResponsesStream(
 ) (*responses.Response, error) {
 	resp, backend, err := sendChatRequest(c, chatReq)
 	if backend != nil {
+		setGatewayAccountID(c, backend.StoreAccountID)
 		defer backend.Release()
 	}
 	if err != nil {
@@ -196,7 +197,7 @@ func executeChatGPTResponsesStream(
 
 	// 策略 1：/v1/responses + tools -> 保留 Codex 拒答重试缓冲模式（ToolStreamBufferAndRetry）
 	if toolMode == platform.ToolStreamBufferAndRetry && completions.HasTools(apiReq) {
-		res, completed, err := streamChatGPTToolsBufferAndRetry(c, apiReq, resp, responseID, model, created, inputTokens, emit)
+		res, completed, err := streamChatGPTToolsBufferAndRetry(c, apiReq, resp, backend.Release, responseID, model, created, inputTokens, emit)
 		if err != nil {
 			return nil, err
 		}
@@ -267,6 +268,11 @@ func executeChatGPTResponsesStream(
 	}
 	hasTools := completions.HasTools(apiReq)
 	currentResp := resp
+	defer func() {
+		if currentResp != nil && currentResp != resp && currentResp.Body != nil {
+			_ = currentResp.Body.Close()
+		}
+	}()
 	for round := 0; round < remaining; round++ {
 		var detector *completions.StreamToolDetector
 		if hasTools {
@@ -376,7 +382,6 @@ func executeChatGPTResponsesStream(
 			_ = currentResp.Body.Close()
 		}
 		currentResp = nextResp
-		defer currentResp.Body.Close()
 		aggregated.FinishReason = ""
 	}
 
@@ -457,12 +462,22 @@ func streamChatGPTToolsBufferAndRetry(
 	c *gin.Context,
 	apiReq *completions.ApiReq,
 	resp *http.Response,
+	releaseInitial func(),
 	responseID, model string,
 	created int64,
 	inputTokens int,
 	emit func(responses.Event) error,
 ) (*chatResult, *responses.Response, error) {
 	currentResp := resp
+	var releaseRetry func()
+	defer func() {
+		if currentResp != nil && currentResp != resp && currentResp.Body != nil {
+			_ = currentResp.Body.Close()
+		}
+		if releaseRetry != nil {
+			releaseRetry()
+		}
+	}()
 	var result *chatResult
 	const maxToolAttempts = 3
 	for attempt := 0; attempt < maxToolAttempts; attempt++ {
@@ -519,10 +534,21 @@ func streamChatGPTToolsBufferAndRetry(
 		}
 		result.Content = textBuf.String()
 		if attempt < maxToolAttempts-1 && looksLikeToolRefusal(result.Content) {
+			// 先释放前一次请求的响应体和并发槽，避免重试时并发槽叠加占满。
+			if currentResp != nil && currentResp.Body != nil {
+				_ = currentResp.Body.Close()
+			}
+			if releaseRetry != nil {
+				releaseRetry()
+				releaseRetry = nil
+			} else if releaseInitial != nil {
+				releaseInitial()
+			}
 			retryReq := buildToolRetryChatRequest(apiReq, result)
 			nextResp, nextBackend, err := sendChatRequest(c, completions.BuildChatRequest(retryReq))
 			if nextBackend != nil {
-				defer nextBackend.Release()
+				setGatewayAccountID(c, nextBackend.StoreAccountID)
+				releaseRetry = nextBackend.Release
 			}
 			if err != nil || nextResp == nil {
 				break
@@ -533,11 +559,7 @@ func streamChatGPTToolsBufferAndRetry(
 				logx.WithContext(c.Request.Context()).Warnf("tool retry upstream status=%d body=%s", nextResp.StatusCode, string(body))
 				break
 			}
-			if currentResp != resp && currentResp.Body != nil {
-				_ = currentResp.Body.Close()
-			}
 			currentResp = nextResp
-			defer currentResp.Body.Close()
 			continue
 		}
 		break

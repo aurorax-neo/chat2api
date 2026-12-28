@@ -7,6 +7,26 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const ginGatewayAccountIDKey = "gateway_account_id"
+
+func setGatewayAccountID(c *gin.Context, accountID int64) {
+	if c != nil && accountID > 0 {
+		c.Set(ginGatewayAccountIDKey, accountID)
+	}
+}
+
+func gatewayAccountID(c *gin.Context) int64 {
+	if c == nil {
+		return 0
+	}
+	if v, ok := c.Get(ginGatewayAccountIDKey); ok {
+		if id, ok := v.(int64); ok {
+			return id
+		}
+	}
+	return 0
+}
+
 func recordGatewayUsage(c *gin.Context, model, path string, stream bool, inputTokens, outputTokens, reasoningTokens, imageCount int, durationMS int64, statusCode int) {
 	st := store.Get()
 	if st == nil || c == nil {
@@ -32,6 +52,7 @@ func recordGatewayUsage(c *gin.Context, model, path string, stream bool, inputTo
 	_, _ = st.SettleRequestUsage(store.UsageSettlementInput{
 		UserID:          userID,
 		APIKeyID:        keyID,
+		AccountID:       gatewayAccountID(c),
 		GroupID:         groupID,
 		Platform:        platformName,
 		Model:           model,

@@ -123,6 +123,7 @@
 
         <TurnstileWidget
           v-if="appStore.publicSettings.turnstile_enabled && appStore.publicSettings.turnstile_site_key"
+          ref="turnstileRef"
           :site-key="appStore.publicSettings.turnstile_site_key"
           @verify="(t) => (turnstileToken = t)"
           @expire="() => (turnstileToken = '')"
@@ -173,6 +174,7 @@ const form = reactive({
   promo_code: '',
 })
 
+const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
 const turnstileToken = ref('')
 const submitting = ref(false)
 const sendingCode = ref(false)
@@ -264,6 +266,11 @@ async function handleSendCode() {
     errorMsg.value = err instanceof Error ? err.message : '验证码发送失败'
   } finally {
     sendingCode.value = false
+    // Turnstile token 为一次性凭证，发送验证码消耗后必须重置，避免提交注册时复用失效 token。
+    if (appStore.publicSettings.turnstile_enabled) {
+      turnstileToken.value = ''
+      turnstileRef.value?.reset()
+    }
   }
 }
 
@@ -292,6 +299,10 @@ async function handleSubmit() {
     void router.replace('/dashboard')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '注册失败'
+    if (appStore.publicSettings.turnstile_enabled) {
+      turnstileToken.value = ''
+      turnstileRef.value?.reset()
+    }
   } finally {
     submitting.value = false
   }

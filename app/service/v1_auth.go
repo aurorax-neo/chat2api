@@ -90,8 +90,8 @@ func V1AuthRegister(c *gin.Context) {
 		RespError(c, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if email == "" || !strings.Contains(email, "@") {
+	email, err := auth.ValidateEmail(req.Email)
+	if err != nil {
 		RespError(c, http.StatusBadRequest, "valid email is required")
 		return
 	}
@@ -109,19 +109,28 @@ func V1AuthRegister(c *gin.Context) {
 			return
 		}
 	}
+	// 先校验邮箱唯一性、邀请码和优惠码有效性，避免输入错误时提前烧毁 6 位邮箱验证码。
+	if st.FindUserByEmail(email) != nil {
+		RespError(c, http.StatusConflict, "email already registered")
+		return
+	}
+	if cfg.InvitationCodeEnabled {
+		if _, ierr := st.ValidateInvitationCode(req.InvitationCode); ierr != nil {
+			RespError(c, http.StatusBadRequest, ierr.Error())
+			return
+		}
+	}
+	if cfg.PromoCodeEnabled && strings.TrimSpace(req.PromoCode) != "" {
+		if _, perr := st.ValidatePromoCode(req.PromoCode); perr != nil {
+			RespError(c, http.StatusBadRequest, perr.Error())
+			return
+		}
+	}
 	if cfg.EmailVerifyEnabled {
 		if !auth.VerifyAndConsumeCode(st, email, "register", req.VerifyCode) {
 			RespError(c, http.StatusBadRequest, "invalid or expired verification code")
 			return
 		}
-	}
-	if cfg.InvitationCodeEnabled && strings.TrimSpace(req.InvitationCode) == "" {
-		RespError(c, http.StatusBadRequest, "invitation code is required")
-		return
-	}
-	if st.FindUserByEmail(email) != nil {
-		RespError(c, http.StatusConflict, "email already registered")
-		return
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
@@ -304,15 +313,30 @@ func V1AuthSendVerifyCode(c *gin.Context) {
 			return
 		}
 	}
+	cleanEmail, err := auth.ValidateEmail(req.Email)
+	if err != nil {
+		RespError(c, http.StatusBadRequest, "valid email is required")
+		return
+	}
 	purpose := strings.TrimSpace(req.Purpose)
-	if purpose != "reset_password" {
-		purpose = "register"
-		if !cfg.RegistrationEnabled || !cfg.EmailVerifyEnabled {
-			RespError(c, http.StatusForbidden, "email verification is not enabled")
+	if purpose == "reset_password" {
+		if !cfg.PasswordResetEnabled {
+			RespError(c, http.StatusForbidden, "password reset is disabled")
 			return
 		}
+		// 防止通过 reset_password 探测邮箱是否存在或滥发邮件
+		if st.FindUserByEmail(cleanEmail) != nil {
+			_, _ = auth.GenerateAndSendVerifyCode(st, cleanEmail, purpose)
+		}
+		RespSuccess(c, gin.H{"message": "if the email is registered, a verification code has been sent", "countdown": 60})
+		return
 	}
-	cd, err := auth.GenerateAndSendVerifyCode(st, req.Email, purpose)
+	purpose = "register"
+	if !cfg.RegistrationEnabled || !cfg.EmailVerifyEnabled {
+		RespError(c, http.StatusForbidden, "email verification is not enabled")
+		return
+	}
+	cd, err := auth.GenerateAndSendVerifyCode(st, cleanEmail, purpose)
 	if err != nil {
 		RespError(c, http.StatusBadRequest, err.Error())
 		return
@@ -384,11 +408,14 @@ func V1AuthForgotPassword(c *gin.Context) {
 			return
 		}
 	}
-	if st.FindUserByEmail(req.Email) != nil {
-		if _, err := auth.GenerateAndSendVerifyCode(st, req.Email, "reset_password"); err != nil {
-			RespError(c, http.StatusBadRequest, err.Error())
-			return
-		}
+	cleanEmail, err := auth.ValidateEmail(req.Email)
+	if err != nil {
+		RespError(c, http.StatusBadRequest, "valid email is required")
+		return
+	}
+	if st.FindUserByEmail(cleanEmail) != nil {
+		// 冷却或发送状态一律静默返回通用成功，防止枚举注册邮箱
+		_, _ = auth.GenerateAndSendVerifyCode(st, cleanEmail, "reset_password")
 	}
 	RespSuccess(c, gin.H{"message": "if the email is registered, a verification code has been sent"})
 }

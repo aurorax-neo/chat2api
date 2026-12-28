@@ -77,6 +77,16 @@ func RegisterSPA(engine *gin.Engine) {
 		}
 
 		clean := path.Clean("/" + rawPath)
+		if clean == "/v1" || strings.HasPrefix(clean, "/v1/") {
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": gin.H{
+					"message": "route not found",
+					"type":    "invalid_request_error",
+					"code":    "not_found",
+				},
+			})
+			return
+		}
 		if isAPIPath(clean) {
 			c.JSON(http.StatusNotFound, gin.H{"code": http.StatusNotFound, "message": "route not found"})
 			return

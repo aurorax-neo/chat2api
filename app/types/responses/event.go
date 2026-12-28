@@ -4,7 +4,7 @@ import "encoding/json"
 
 type Event struct {
 	EventID        string       `json:"event_id,omitempty"`
-	SequenceNumber int          `json:"sequence_number,omitempty"`
+	SequenceNumber int          `json:"sequence_number"`
 	Type           string       `json:"type"`
 	ResponseID     string       `json:"response_id,omitempty"`
 	Response       *Response    `json:"response,omitempty"`

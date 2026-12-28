@@ -13,6 +13,7 @@
 
       <TurnstileWidget
         v-if="appStore.publicSettings.turnstile_enabled && appStore.publicSettings.turnstile_site_key"
+        ref="turnstileRef"
         :site-key="appStore.publicSettings.turnstile_site_key"
         @verify="(t) => (turnstileToken = t)"
         @expire="() => (turnstileToken = '')"
@@ -50,6 +51,7 @@ const appStore = useAppStore()
 const toast = useToastStore()
 
 const email = ref('')
+const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
 const turnstileToken = ref('')
 const submitting = ref(false)
 const errorMsg = ref('')
@@ -63,6 +65,10 @@ async function handleSubmit() {
     void router.push({ path: '/reset-password', query: { email: email.value } })
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '发送失败'
+    if (appStore.publicSettings.turnstile_enabled) {
+      turnstileToken.value = ''
+      turnstileRef.value?.reset()
+    }
   } finally {
     submitting.value = false
   }

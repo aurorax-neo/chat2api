@@ -206,6 +206,8 @@ func (s *Store) UpdateUser(id int64, upd UserUpdate) (*User, error) {
 		u.TokenVersion++
 		revokeTokens = true
 	}
+	origRole := u.Role
+	origStatus := u.Status
 	if upd.Role != nil {
 		role := strings.ToLower(strings.TrimSpace(*upd.Role))
 		if role == RoleAdmin || role == RoleUser {
@@ -222,6 +224,13 @@ func (s *Store) UpdateUser(id int64, upd UserUpdate) (*User, error) {
 			revokeTokens = true
 		}
 		u.Status = st
+	}
+	if origRole == RoleAdmin && origStatus == StatusActive && (u.Role != RoleAdmin || u.Status != StatusActive) {
+		var activeAdmins int64
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ? AND status = ?`, RoleAdmin, StatusActive).Scan(&activeAdmins)
+		if activeAdmins <= 1 {
+			return nil, fmt.Errorf("%w: cannot disable or demote the last active admin user", ErrConflict)
+		}
 	}
 	if upd.Balance != nil {
 		u.Balance = *upd.Balance

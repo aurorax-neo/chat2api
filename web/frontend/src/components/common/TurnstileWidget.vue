@@ -61,6 +61,14 @@ async function renderWidget() {
   }
 }
 
+function reset() {
+  if (widgetId && window.turnstile) {
+    window.turnstile.reset(widgetId)
+  }
+}
+
+defineExpose({ reset })
+
 onMounted(() => void renderWidget())
 watch(() => props.siteKey, () => void renderWidget())
 onBeforeUnmount(() => {

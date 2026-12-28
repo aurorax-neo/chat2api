@@ -203,10 +203,40 @@ func applyRequestModeration(c *gin.Context, messages []completions.ApiMessage) (
 	if decision.Action == "mask" && decision.Text != text {
 		out := make([]completions.ApiMessage, len(messages))
 		copy(out, messages)
-		out[idx].Content = decision.Text
+		out[idx].Content = maskMessageContentInPlace(st, out[idx].Content, decision.Text)
 		return out, true
 	}
 	return messages, true
+}
+
+// maskMessageContentInPlace 在多模态内容数组中仅脱敏文本部分，完整保留 image_url/input_image 附件。
+func maskMessageContentInPlace(st *store.Store, content interface{}, fallback string) interface{} {
+	switch v := content.(type) {
+	case string:
+		return fallback
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			switch part := item.(type) {
+			case string:
+				out[i] = st.ModerateRequest(part).Text
+			case map[string]interface{}:
+				cp := make(map[string]interface{}, len(part))
+				for k, val := range part {
+					cp[k] = val
+				}
+				if text, ok := part["text"].(string); ok {
+					cp["text"] = st.ModerateRequest(text).Text
+				}
+				out[i] = cp
+			default:
+				out[i] = item
+			}
+		}
+		return out
+	default:
+		return fallback
+	}
 }
 
 func apiMessageContentText(content interface{}) string {
@@ -258,7 +288,7 @@ func applyResponsesRequestModeration(c *gin.Context, apiReq *responses.ApiReq) b
 		if _, ok := apiReq.Input.(string); ok {
 			apiReq.Input = decision.Text
 		} else {
-			apiReq.Input = replaceResponsesLastUserText(apiReq.Input, decision.Text)
+			apiReq.Input = replaceResponsesLastUserText(st, apiReq.Input, decision.Text)
 		}
 	}
 	return true
@@ -274,7 +304,7 @@ func responsesInputLastUserText(input interface{}) string {
 	return ""
 }
 
-func replaceResponsesLastUserText(input interface{}, newText string) interface{} {
+func replaceResponsesLastUserText(st *store.Store, input interface{}, newText string) interface{} {
 	items, ok := input.([]interface{})
 	if !ok {
 		return newText
@@ -294,7 +324,7 @@ func replaceResponsesLastUserText(input interface{}, newText string) interface{}
 		for k, v := range item {
 			cp[k] = v
 		}
-		cp["content"] = newText
+		cp["content"] = maskMessageContentInPlace(st, item["content"], newText)
 		out[i] = cp
 		return out
 	}
