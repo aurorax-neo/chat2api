@@ -26,25 +26,55 @@ type AccessTokenPool struct {
 	mu           sync.Mutex
 	AccessTokens []*AccessToken
 	index        int
+	inFlight     map[int64]int
 }
 
 type AccessToken struct {
-	Token          string `yaml:"token,omitempty"`
-	ExpiresAt      int64  `yaml:"expires_at,omitempty"`
-	RefreshToken   string `yaml:"refresh_token,omitempty"`
-	AccountIndex   int    `yaml:"-"`
-	StoreAccountID int64  `yaml:"-"`
-	GroupID        int64  `yaml:"-"`
-	Proxy          string `yaml:"proxy,omitempty"`
-	PUID           string `yaml:"puid,omitempty"`
-	TeamUserID     string `yaml:"team_user_id,omitempty"` // Chatgpt-Account-Id
-	CanUseAt       int64  `yaml:"-"`
+	Token          string  `yaml:"token,omitempty"`
+	ExpiresAt      int64   `yaml:"expires_at,omitempty"`
+	RefreshToken   string  `yaml:"refresh_token,omitempty"`
+	AccountIndex   int     `yaml:"-"`
+	StoreAccountID int64   `yaml:"-"`
+	GroupID        int64   `yaml:"-"`
+	GroupIDs       []int64 `yaml:"-"`
+	Priority       int     `yaml:"-"`
+	Concurrency    int     `yaml:"-"`
+	Proxy          string  `yaml:"proxy,omitempty"`
+	PUID           string  `yaml:"puid,omitempty"`
+	TeamUserID     string  `yaml:"team_user_id,omitempty"` // Chatgpt-Account-Id
+	CanUseAt       int64   `yaml:"-"`
+}
+
+func (t *AccessToken) belongsToGroup(groupID int64) bool {
+	if groupID <= 0 {
+		return true
+	}
+	if t == nil {
+		return false
+	}
+	if len(t.GroupIDs) > 0 {
+		for _, gid := range t.GroupIDs {
+			if gid == groupID {
+				return true
+			}
+		}
+		return false
+	}
+	return t.GroupID == groupID
+}
+
+func (t *AccessToken) accountKey() int64 {
+	if t.StoreAccountID > 0 {
+		return t.StoreAccountID
+	}
+	return int64(t.AccountIndex) + 1
 }
 
 func newAccessTokenPool() *AccessTokenPool {
 	return &AccessTokenPool{
 		AccessTokens: make([]*AccessToken, 0),
 		index:        -1,
+		inFlight:     make(map[int64]int),
 	}
 }
 
@@ -66,6 +96,9 @@ func (a *AccessTokenPool) Reset() {
 	defer a.mu.Unlock()
 	a.AccessTokens = make([]*AccessToken, 0)
 	a.index = -1
+	if a.inFlight == nil {
+		a.inFlight = make(map[int64]int)
+	}
 }
 
 func (a *AccessTokenPool) AppendAccessTokens(accessTokens []*AccessToken) {
@@ -90,11 +123,27 @@ func (a *AccessTokenPool) CanUseSize() int {
 	now := common.GetTimestampSecond(0)
 	count := 0
 	for _, v := range a.AccessTokens {
-		if v.CanUseAt <= now && v.ExpiresAt > now {
+		if v != nil && v.CanUseAt <= now && v.ExpiresAt > now {
 			count++
 		}
 	}
 	return count
+}
+
+func (a *AccessTokenPool) InFlightCount(accountID int64) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inFlight[accountID]
+}
+
+func (a *AccessTokenPool) TotalInFlight() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	total := 0
+	for _, v := range a.inFlight {
+		total += v
+	}
+	return total
 }
 
 func (a *AccessTokenPool) GetToken() string {
@@ -106,62 +155,94 @@ func (a *AccessTokenPool) GetToken() string {
 }
 
 func (a *AccessTokenPool) GetAccessToken() *AccessToken {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	if len(a.AccessTokens) == 0 {
-		return nil
+	tok, rel := a.AcquireForGroup(0)
+	if tok != nil && rel != nil {
+		rel()
 	}
-
-	now := common.GetTimestampSecond(0)
-	total := len(a.AccessTokens)
-
-	for i := 0; i < total; i++ {
-		a.index = (a.index + 1) % total
-		token := a.AccessTokens[a.index]
-		if token.CanUseAt <= now && token.ExpiresAt > now {
-			return token
-		}
-	}
-
-	return nil
+	return tok
 }
 
-// GetAccessTokenForGroup 按分组选择可用账号；groupID<=0 时等价于全池轮询。
+// GetAccessTokenForGroup 按分组选择可用账号（不占位，保留向后兼容）。
 func (a *AccessTokenPool) GetAccessTokenForGroup(groupID int64) *AccessToken {
-	if groupID <= 0 {
-		return a.GetAccessToken()
+	tok, rel := a.AcquireForGroup(groupID)
+	if tok != nil && rel != nil {
+		rel()
 	}
+	return tok
+}
+
+// AcquireForGroup 按分组选择可用账号并占用并发槽：
+// 按 Priority 升序分桶，同优先级内按最少活跃并发 + 轮询选择，返回账号副本和幂等释放函数。
+func (a *AccessTokenPool) AcquireForGroup(groupID int64) (*AccessToken, func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.AccessTokens) == 0 {
-		return nil
+		return nil, func() {}
+	}
+	if a.inFlight == nil {
+		a.inFlight = make(map[int64]int)
 	}
 	now := common.GetTimestampSecond(0)
 	total := len(a.AccessTokens)
+
+	bestIdx := -1
+	bestPrio := 0
+	bestLoad := 0
 	for i := 0; i < total; i++ {
-		a.index = (a.index + 1) % total
-		token := a.AccessTokens[a.index]
-		if token == nil || token.GroupID != groupID {
+		idx := (a.index + 1 + i) % total
+		tok := a.AccessTokens[idx]
+		if tok == nil || !tok.belongsToGroup(groupID) {
 			continue
 		}
-		if token.CanUseAt <= now && token.ExpiresAt > now {
-			return token
+		if tok.CanUseAt > now || tok.ExpiresAt <= now {
+			continue
+		}
+		key := tok.accountKey()
+		load := a.inFlight[key]
+		if tok.Concurrency > 0 && load >= tok.Concurrency {
+			continue
+		}
+		prio := tok.Priority
+		if bestIdx < 0 || prio < bestPrio || (prio == bestPrio && load < bestLoad) {
+			bestIdx = idx
+			bestPrio = prio
+			bestLoad = load
 		}
 	}
-	return nil
+	if bestIdx < 0 {
+		return nil, func() {}
+	}
+	a.index = bestIdx
+	chosen := a.AccessTokens[bestIdx]
+	key := chosen.accountKey()
+	a.inFlight[key]++
+	cp := *chosen
+	if len(chosen.GroupIDs) > 0 {
+		cp.GroupIDs = append([]int64(nil), chosen.GroupIDs...)
+	}
+	var onceRel sync.Once
+	release := func() {
+		onceRel.Do(func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.inFlight[key] > 0 {
+				a.inFlight[key]--
+				if a.inFlight[key] == 0 {
+					delete(a.inFlight, key)
+				}
+			}
+		})
+	}
+	return &cp, release
 }
 
-// GetRefreshableAccessTokenForGroup 返回指定分组中第一个带 refresh_token 且未在冷却中的账号副本。
+// GetRefreshableAccessTokenForGroup 返回指定分组中带 refresh_token 且未在冷却中的账号副本。
 func (a *AccessTokenPool) GetRefreshableAccessTokenForGroup(groupID int64) *AccessToken {
-	if groupID <= 0 {
-		return a.GetRefreshableAccessToken()
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := common.GetTimestampSecond(0)
 	for _, v := range a.AccessTokens {
-		if v == nil || v.GroupID != groupID || strings.TrimSpace(v.RefreshToken) == "" {
+		if v == nil || !v.belongsToGroup(groupID) || strings.TrimSpace(v.RefreshToken) == "" {
 			continue
 		}
 		if v.CanUseAt > now {
@@ -175,15 +256,12 @@ func (a *AccessTokenPool) GetRefreshableAccessTokenForGroup(groupID int64) *Acce
 
 // NextAvailableAtForGroup 返回指定分组最早冷却解除时间。
 func (a *AccessTokenPool) NextAvailableAtForGroup(groupID int64) int64 {
-	if groupID <= 0 {
-		return a.NextAvailableAt()
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := common.GetTimestampSecond(0)
 	var earliest int64
 	for _, v := range a.AccessTokens {
-		if v == nil || v.GroupID != groupID || v.CanUseAt <= now {
+		if v == nil || !v.belongsToGroup(groupID) || v.CanUseAt <= now {
 			continue
 		}
 		if earliest == 0 || v.CanUseAt < earliest {
@@ -193,26 +271,10 @@ func (a *AccessTokenPool) NextAvailableAtForGroup(groupID int64) int64 {
 	return earliest
 }
 
-// GetRefreshableAccessToken 返回池中第一个带 refresh_token 且未在冷却中的账号副本。
-// 用于 access_token 已过期时通过 refresh_token 续期，而不是直接报池空。
 func (a *AccessTokenPool) GetRefreshableAccessToken() *AccessToken {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	now := common.GetTimestampSecond(0)
-	for _, v := range a.AccessTokens {
-		if v == nil || strings.TrimSpace(v.RefreshToken) == "" {
-			continue
-		}
-		if v.CanUseAt > now {
-			continue
-		}
-		cp := *v
-		return &cp
-	}
-	return nil
+	return a.GetRefreshableAccessTokenForGroup(0)
 }
 
-// FindByAccountIndex 按配置中的账号下标查找账号副本。
 func (a *AccessTokenPool) FindByAccountIndex(index int) *AccessToken {
 	if index < 0 {
 		return nil
@@ -228,7 +290,6 @@ func (a *AccessTokenPool) FindByAccountIndex(index int) *AccessToken {
 	return nil
 }
 
-// UpdateAccountToken 用刷新后的 token 替换池中账号条目（替换整个对象，避免并发读写竞态）。
 func (a *AccessTokenPool) UpdateAccountToken(accountIndex int, oldToken string, newToken string, expiresAt int64, refreshToken string) *AccessToken {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -262,32 +323,17 @@ func (a *AccessTokenPool) SetCanUseAt(token string, canUseAt int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, v := range a.AccessTokens {
-		if v.Token == token {
+		if v != nil && v.Token == token {
 			v.CanUseAt = canUseAt
 			break
 		}
 	}
 }
 
-// NextAvailableAt 返回池中最早的冷却解除时间（秒级时间戳）。
-// 所有账号都未处于冷却时返回 0。
 func (a *AccessTokenPool) NextAvailableAt() int64 {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	now := common.GetTimestampSecond(0)
-	var earliest int64
-	for _, v := range a.AccessTokens {
-		if v == nil || v.CanUseAt <= now {
-			continue
-		}
-		if earliest == 0 || v.CanUseAt < earliest {
-			earliest = v.CanUseAt
-		}
-	}
-	return earliest
+	return a.NextAvailableAtForGroup(0)
 }
 
-// FindByToken 按 Authorization/Bearer token 查找池中账号元数据。
 func (a *AccessTokenPool) FindByToken(token string) *AccessToken {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -17,6 +17,7 @@ import (
 	"chat2api/app/conf"
 	"chat2api/app/constant"
 	"chat2api/app/so"
+	"chat2api/app/store"
 	"chat2api/app/token_pool"
 	"chat2api/app/turnstile"
 
@@ -39,6 +40,10 @@ type Client struct {
 	Cookies        tls_client_httpi.Cookies
 	Pow            Resources
 	StartTime      time.Time
+	StoreAccountID int64
+
+	releaseOnce sync.Once
+	releaseFn   func()
 
 	// SO (session observer) state, aligned with aurora TurnStile.
 	soSession    *so.Session
@@ -93,7 +98,7 @@ func NewWithContext(ctx context.Context, token string, retry int) (*Client, erro
 		return newClient(token, "")
 	}
 	if !token_pool.GetAccessTokenPool().IsEmpty() {
-		accessToken, err := resolvePoolToken(ctx)
+		accessToken, release, err := resolvePoolTokenWithSlot(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -105,14 +110,24 @@ func NewWithContext(ctx context.Context, token string, retry int) (*Client, erro
 				if client != nil {
 					applyAccountMeta(client, refreshed)
 				}
+			} else if refreshErr != nil && accessToken.StoreAccountID > 0 {
+				if st := store.Get(); st != nil {
+					st.SetAccountError(accessToken.StoreAccountID, refreshErr.Error())
+				}
 			}
 		}
-		if client == nil && retry > 0 {
-			return NewWithContext(ctx, token, retry-1)
+		if client == nil {
+			if release != nil {
+				release()
+			}
+			if retry > 0 {
+				return NewWithContext(ctx, token, retry-1)
+			}
+			return nil, err
 		}
-		if client != nil {
-			applyAccountMeta(client, accessToken)
-		}
+		client.releaseFn = release
+		client.StoreAccountID = accessToken.StoreAccountID
+		applyAccountMeta(client, accessToken)
 		return client, err
 	}
 	if strings.HasPrefix(localToken, "sk-") {

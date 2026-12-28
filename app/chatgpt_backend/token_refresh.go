@@ -117,32 +117,54 @@ func refreshProxy(token *token_pool.AccessToken) string {
 	return strings.TrimSpace(conf.GetApp().Proxy)
 }
 
-// resolvePoolToken 返回本次请求可用的账号 token；必要时先续期。
-// 若请求上下文中带有管理存储的 API Key，则只从该 Key 绑定账号分组的账号中选择。
+// resolvePoolToken 返回本次请求可用的账号 token（不占用并发槽，供向后兼容测试使用）。
 func resolvePoolToken(ctx context.Context) (*token_pool.AccessToken, error) {
+	tok, rel, err := resolvePoolTokenWithSlot(ctx)
+	if rel != nil {
+		rel()
+	}
+	return tok, err
+}
+
+// resolvePoolTokenWithSlot 返回本次请求可用的账号 token 并占用并发槽；必要时先续期。
+// 若请求上下文中带有管理存储的 API Key，则只从该 Key 绑定账号分组的账号中选择。
+func resolvePoolTokenWithSlot(ctx context.Context) (*token_pool.AccessToken, func(), error) {
 	pool := token_pool.GetAccessTokenPool()
 	if pool.IsEmpty() {
-		return nil, fmt.Errorf("access token pool is empty")
+		return nil, nil, fmt.Errorf("access token pool is empty")
 	}
 	var groupID int64
 	if k := store.APIKeyFromContext(ctx); k != nil {
 		groupID = k.GroupID
 	}
-	accessToken := pool.GetAccessTokenForGroup(groupID)
+	accessToken, release := pool.AcquireForGroup(groupID)
 	if accessToken == nil {
 		// 全部分组账号已过期：尝试取带 refresh_token 的账号续期。
 		accessToken = pool.GetRefreshableAccessTokenForGroup(groupID)
+		release = func() {}
 	}
 	if accessToken == nil || accessToken.Token == "" {
 		if until := pool.NextAvailableAtForGroup(groupID); until > 0 {
-			return nil, &token_pool.CooldownError{Until: until}
+			return nil, nil, &token_pool.CooldownError{Until: until}
 		}
-		return nil, fmt.Errorf("access token pool is empty")
+		return nil, nil, fmt.Errorf("access token pool is empty")
 	}
 	if tokenNeedsRefresh(accessToken) {
 		if refreshed, err := refreshPoolToken(accessToken); err == nil && refreshed != nil {
 			accessToken = refreshed
 		}
 	}
-	return accessToken, nil
+	return accessToken, release, nil
+}
+
+// Release 释放账号池并发槽（幂等，可安全多次调用）。
+func (c *Client) Release() {
+	if c == nil {
+		return
+	}
+	c.releaseOnce.Do(func() {
+		if c.releaseFn != nil {
+			c.releaseFn()
+		}
+	})
 }

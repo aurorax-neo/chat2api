@@ -12,6 +12,9 @@ func runResponsesTextChat(c *gin.Context, apiReq *completions.ApiReq, streamResp
 	// streamResponses=true 时走 responses 事件封装；false 时复用完整对话循环。
 	if streamResponses {
 		resp, backend, err := sendChatRequest(c, chatReq)
+		if backend != nil {
+			defer backend.Release()
+		}
 		if err != nil {
 			return nil, err
 		}

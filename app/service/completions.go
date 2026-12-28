@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"chat2api/app/chatgpt_backend"
 	"chat2api/app/common"
+	"chat2api/app/store"
 	"chat2api/app/token_pool"
 	"chat2api/app/types/chat"
 	"chat2api/app/types/completions"
@@ -101,6 +102,9 @@ func Completions(c *gin.Context) {
 
 func runChatCompletionConversation(c *gin.Context, apiReq *completions.ApiReq, chatReq *chat.Request) (*chatResult, error) {
 	response, backend, err := sendChatRequest(c, chatReq)
+	if backend != nil {
+		defer backend.Release()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +228,13 @@ func handleResponseError(c *gin.Context, response *http.Response, accessToken st
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
 	if response.StatusCode == http.StatusTooManyRequests {
 		canUseAt := rateLimitCanUseAt(response, body)
-		token_pool.GetAccessTokenPool().SetCanUseAt(accessToken, canUseAt)
+		pool := token_pool.GetAccessTokenPool()
+		pool.SetCanUseAt(accessToken, canUseAt)
+		if meta := pool.FindByToken(accessToken); meta != nil && meta.StoreAccountID > 0 {
+			if st := store.Get(); st != nil {
+				st.SetAccountRateLimit(meta.StoreAccountID, canUseAt)
+			}
+		}
 		logx.WithContext(c.Request.Context()).Warnf("upstream rate limited, account cooldown until %s, body=%s", time.Unix(canUseAt, 0).Format("2006-01-02 15:04:05"), truncateLogBody(body))
 	}
 	var errorResponse map[string]interface{}
