@@ -361,6 +361,7 @@ type AccountCredentials struct {
 	AccessToken  string `json:"access_token,omitempty"`
 	RefreshToken string `json:"refresh_token,omitempty"`
 	IDToken      string `json:"id_token,omitempty"`
+	SessionToken string `json:"session_token,omitempty"`
 	AccountID    string `json:"account_id,omitempty"`
 	TeamUserID   string `json:"team_user_id,omitempty"`
 	PUID         string `json:"puid,omitempty"`
@@ -380,6 +381,7 @@ type Account struct {
 	AccessToken      string            `json:"-"`
 	RefreshToken     string            `json:"-"`
 	IDToken          string            `json:"-"`
+	SessionToken     string            `json:"-"`
 	AccountID        string            `json:"account_id,omitempty"`
 	TeamUserID       string            `json:"team_user_id,omitempty"`
 	PUID             string            `json:"puid,omitempty"`
@@ -412,6 +414,7 @@ type AccountInput struct {
 	AccessToken    string            `json:"access_token"`
 	RefreshToken   string            `json:"refresh_token"`
 	IDToken        string            `json:"id_token"`
+	SessionToken   string            `json:"session_token"`
 	AccountID      string            `json:"account_id"`
 	TeamUserID     string            `json:"team_user_id"`
 	PUID           string            `json:"puid"`
@@ -437,6 +440,7 @@ type AccountUpdate struct {
 	AccessToken    *string           `json:"access_token"`
 	RefreshToken   *string           `json:"refresh_token"`
 	IDToken        *string           `json:"id_token"`
+	SessionToken   *string           `json:"session_token"`
 	AccountID      *string           `json:"account_id"`
 	TeamUserID     *string           `json:"team_user_id"`
 	PUID           *string           `json:"puid"`

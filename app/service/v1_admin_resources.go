@@ -27,6 +27,7 @@ type adminAccountView struct {
 	*store.Account
 	HasAccessToken  bool   `json:"has_access_token"`
 	HasRefreshToken bool   `json:"has_refresh_token"`
+	HasSessionToken bool   `json:"has_session_token"`
 	TokenPreview    string `json:"token_preview,omitempty"`
 }
 
@@ -46,6 +47,7 @@ func toAdminAccountView(a *store.Account) *adminAccountView {
 		Account:         a,
 		HasAccessToken:  strings.TrimSpace(a.AccessToken) != "",
 		HasRefreshToken: strings.TrimSpace(a.RefreshToken) != "",
+		HasSessionToken: strings.TrimSpace(a.SessionToken) != "",
 		TokenPreview:    preview,
 	}
 }
@@ -611,13 +613,28 @@ func V1AdminRefreshAccount(c *gin.Context) {
 		RespError(c, http.StatusNotFound, "account not found")
 		return
 	}
-	if strings.TrimSpace(acc.RefreshToken) == "" {
-		RespError(c, http.StatusBadRequest, "account has no refresh_token configured")
-		return
-	}
 	proxyURL := st.ProxyURL(acc.ProxyID)
 	if proxyURL == "" {
 		proxyURL = strings.TrimSpace(conf.GetApp().Proxy)
+	}
+	if strings.TrimSpace(acc.RefreshToken) == "" {
+		if strings.TrimSpace(acc.SessionToken) == "" {
+			RespError(c, http.StatusBadRequest, "account has neither refresh_token nor session_token configured")
+			return
+		}
+		access, nextSession, exp, err := refreshChatGPTAccountViaSession(acc, acc.BaseURL, proxyURL)
+		if err != nil {
+			st.SetAccountError(id, err.Error())
+			RespError(c, http.StatusBadGateway, "session refresh failed: "+err.Error())
+			return
+		}
+		if err := st.UpdateAccountSessionTokens(id, access, nextSession, exp); err != nil {
+			RespStoreError(c, err)
+			return
+		}
+		recordAdminAudit(c, "account.refresh_session", acc.Name, fmt.Sprintf("expires_at=%d", exp))
+		RespSuccess(c, toAdminAccountView(st.GetAccount(id)))
+		return
 	}
 	res, err := oauth.RefreshAccessToken(acc.RefreshToken, proxyURL)
 	if err != nil {

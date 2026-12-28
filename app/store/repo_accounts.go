@@ -31,6 +31,7 @@ func scanAccount(scanner interface{ Scan(...any) error }) (*Account, error) {
 	a.AccessToken = creds.AccessToken
 	a.RefreshToken = creds.RefreshToken
 	a.IDToken = creds.IDToken
+	a.SessionToken = creds.SessionToken
 	a.AccountID = creds.AccountID
 	a.TeamUserID = creds.TeamUserID
 	a.PUID = creds.PUID
@@ -205,6 +206,7 @@ func accountCredsJSON(a *Account) string {
 		AccessToken:  a.AccessToken,
 		RefreshToken: a.RefreshToken,
 		IDToken:      a.IDToken,
+		SessionToken: a.SessionToken,
 		AccountID:    a.AccountID,
 		TeamUserID:   a.TeamUserID,
 		PUID:         a.PUID,
@@ -294,6 +296,7 @@ func (s *Store) CreateAccount(in AccountInput) (*Account, error) {
 		AccessToken:  access,
 		RefreshToken: strings.TrimSpace(in.RefreshToken),
 		IDToken:      strings.TrimSpace(in.IDToken),
+		SessionToken: strings.TrimSpace(in.SessionToken),
 		AccountID:    strings.TrimSpace(in.AccountID),
 		TeamUserID:   strings.TrimSpace(in.TeamUserID),
 		PUID:         strings.TrimSpace(in.PUID),
@@ -385,6 +388,9 @@ func (s *Store) UpdateAccount(id int64, upd AccountUpdate) (*Account, error) {
 	}
 	if upd.IDToken != nil && strings.TrimSpace(*upd.IDToken) != "" {
 		a.IDToken = strings.TrimSpace(*upd.IDToken)
+	}
+	if upd.SessionToken != nil && strings.TrimSpace(*upd.SessionToken) != "" {
+		a.SessionToken = strings.TrimSpace(*upd.SessionToken)
 	}
 	if upd.AccountID != nil {
 		a.AccountID = strings.TrimSpace(*upd.AccountID)
@@ -539,6 +545,51 @@ func (s *Store) UpdateAccountTokens(id int64, accessToken, refreshToken, idToken
 		return err
 	}
 	go s.notifySync()
+	return nil
+}
+
+func (s *Store) UpdateAccountSessionTokens(id int64, accessToken, sessionToken string, expiresAt int64) error {
+	a := s.GetAccount(id)
+	if a == nil {
+		return fmt.Errorf("%w: account %d", ErrNotFound, id)
+	}
+	if v := strings.TrimPrefix(strings.TrimSpace(accessToken), "Bearer "); v != "" {
+		a.AccessToken = v
+	}
+	if v := strings.TrimSpace(sessionToken); v != "" {
+		a.SessionToken = v
+	}
+	if expiresAt > 0 {
+		a.ExpiresAt = expiresAt
+	}
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(
+		`UPDATE accounts SET credentials=?, access_token=?, expires_at=?, status=?, error_message='', updated_at=? WHERE id=?`,
+		accountCredsJSON(a), a.AccessToken, a.ExpiresAt, StatusActive, now, id,
+	); err != nil {
+		return err
+	}
+	go s.notifySync()
+	return nil
+}
+
+func (s *Store) FindChatGPTAccountByIdentity(accountID, email string) *Account {
+	accountID = strings.TrimSpace(accountID)
+	email = strings.ToLower(strings.TrimSpace(email))
+	if accountID == "" && email == "" {
+		return nil
+	}
+	for _, a := range s.ListAccounts() {
+		if a.Platform != PlatformChatGPT {
+			continue
+		}
+		if accountID != "" && strings.EqualFold(strings.TrimSpace(a.AccountID), accountID) {
+			return a
+		}
+		if email != "" && strings.EqualFold(strings.TrimSpace(a.Email), email) {
+			return a
+		}
+	}
 	return nil
 }
 

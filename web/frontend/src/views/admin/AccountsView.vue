@@ -9,6 +9,9 @@
           批量删除
         </button>
       </template>
+      <button type="button" class="btn-secondary btn-sm" @click="openImport">
+        <Icon name="download" size="xs" /> 导入 Session JSON
+      </button>
       <button type="button" class="btn-primary btn-sm" @click="openCreate">
         <Icon name="plus" size="xs" /> 添加账号
       </button>
@@ -54,23 +57,33 @@
           <td colspan="7" class="px-5 py-10 text-center text-gray-400">加载中...</td>
         </tr>
         <tr v-else-if="items.length === 0">
-          <td colspan="7" class="px-5 py-10 text-center text-gray-400">暂无上游账号，点击右上角「添加账号」导入 ChatGPT 凭证</td>
+          <td colspan="7" class="px-5 py-10 text-center text-gray-400">
+            暂无上游账号，可点击右上角「导入 Session JSON」粘贴 chatgpt.com/api/auth/session 响应一键导入
+          </td>
         </tr>
         <tr v-for="a in items" :key="a.id" class="table-row">
           <td class="px-4 py-3.5">
             <input v-model="selectedIds" type="checkbox" :value="a.id" />
           </td>
           <td class="px-4 py-3.5">
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-semibold text-gray-900 dark:text-white">{{ a.name }}</span>
               <span class="rounded bg-teal-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-teal-700 dark:bg-teal-500/15 dark:text-teal-300">
                 {{ a.platform }}
+              </span>
+              <span
+                v-if="a.extra?.plan_type"
+                class="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300"
+              >
+                {{ a.extra.plan_type }}
               </span>
             </div>
             <div class="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-gray-400">
               <span v-if="a.email">{{ a.email }}</span>
               <span v-if="a.token_preview">{{ a.token_preview }}</span>
-              <span v-if="a.has_refresh_token" class="text-emerald-600 dark:text-emerald-400">可自动续期</span>
+              <span v-if="a.has_refresh_token" class="text-emerald-600 dark:text-emerald-400">OAuth 可续期</span>
+              <span v-else-if="a.has_session_token" class="text-sky-600 dark:text-sky-400">Session 可续期</span>
+              <span v-if="a.expires_at" class="text-gray-400">到期 {{ formatDateTime(a.expires_at) }}</span>
             </div>
             <div v-if="a.error_message" class="mt-1 max-w-xs truncate text-[11px] text-rose-500" :title="a.error_message">
               {{ a.error_message }}
@@ -94,7 +107,7 @@
             </span>
             <span v-else class="text-gray-400">直连 / 全局代理</span>
           </td>
-          <td class="px-4 py-3.5 font-mono text-xs">
+          <td class="px-4 py-3.5 num font-mono text-xs">
             <div>P{{ a.priority }} · 并发 {{ a.concurrency }}</div>
             <div class="text-[11px] text-gray-400">最近：{{ formatRelativeTime(a.last_used_at) }}</div>
           </td>
@@ -120,7 +133,7 @@
             <div class="inline-flex flex-wrap justify-end gap-1">
               <button type="button" class="btn-ghost btn-sm" :disabled="busyId === a.id" @click="testAcc(a)">测活</button>
               <button
-                v-if="a.has_refresh_token"
+                v-if="a.has_refresh_token || a.has_session_token"
                 type="button"
                 class="btn-ghost btn-sm"
                 :disabled="busyId === a.id"
@@ -148,6 +161,123 @@
       <Pagination :page="page" :pages="pages" :total="total" @change="load" />
     </template>
   </TablePageLayout>
+
+  <!-- Import Session JSON Modal -->
+  <BaseModal
+    :show="importOpen"
+    title="导入 ChatGPT Session JSON"
+    subtitle="直接粘贴 https://chatgpt.com/api/auth/session 返回的 JSON（支持单条、JSON 数组、每行一条或 Codex auth.json）"
+    width="lg"
+    @close="importOpen = false"
+  >
+    <div class="space-y-4">
+      <div>
+        <div class="mb-1.5 flex items-center justify-between">
+          <label class="text-xs font-medium text-gray-700 dark:text-dark-300">Session JSON 内容 *</label>
+          <label class="cursor-pointer text-xs font-medium text-primary-600 hover:text-primary-500 dark:text-primary-400">
+            从 .json 文件载入
+            <input type="file" accept=".json,.txt,application/json" class="hidden" @change="onImportFileSelect" />
+          </label>
+        </div>
+        <textarea
+          v-model="importForm.raw_json"
+          rows="7"
+          placeholder='粘贴 https://chatgpt.com/api/auth/session 返回的完整 JSON，例如：{"accessToken":"eyJ...","account":{"id":"...","planType":"plus"},"user":{"email":"..."},"sessionToken":"..."}'
+          class="input font-mono text-xs"
+        />
+      </div>
+
+      <!-- Live Parsed Preview -->
+      <div
+        v-if="importPreview.error"
+        class="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-600 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+      >
+        {{ importPreview.error }}
+      </div>
+      <div
+        v-else-if="importPreview.items.length > 0"
+        class="space-y-2 rounded-xl border border-emerald-200/80 bg-emerald-50/60 p-3.5 dark:border-emerald-500/25 dark:bg-emerald-500/10"
+      >
+        <div class="text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+          已自动识别 {{ importPreview.items.length }} 个 ChatGPT 账号
+        </div>
+        <div class="max-h-36 space-y-1.5 overflow-y-auto">
+          <div
+            v-for="(item, idx) in importPreview.items"
+            :key="idx"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/80 px-3 py-2 text-xs dark:bg-dark-900/70"
+          >
+            <div class="min-w-0">
+              <span class="font-semibold text-gray-900 dark:text-white">{{ item.email || item.accountId || `账号 #${idx + 1}` }}</span>
+              <span v-if="item.accountId" class="ml-2 font-mono text-[11px] text-gray-400">{{ item.accountId.slice(0, 12) }}...</span>
+            </div>
+            <div class="flex items-center gap-1.5 font-mono text-[11px]">
+              <span v-if="item.planType" class="rounded bg-indigo-50 px-1.5 py-0.5 uppercase text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
+                {{ item.planType }}
+              </span>
+              <span v-if="item.structure" class="rounded bg-gray-100 px-1.5 py-0.5 text-gray-600 dark:bg-dark-800 dark:text-dark-300">
+                {{ item.structure }}
+              </span>
+              <span v-if="item.hasRefresh" class="text-emerald-600 dark:text-emerald-400">OAuth</span>
+              <span v-else-if="item.hasSession" class="text-sky-600 dark:text-sky-400">Session</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <label class="input-label">绑定账号分组（多选）</label>
+        <div class="flex flex-wrap gap-2 rounded-xl border border-gray-200 p-3 dark:border-dark-700">
+          <label
+            v-for="g in allGroups"
+            :key="g.id"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs"
+            :class="importForm.group_ids.includes(g.id) ? 'border-primary-500 bg-primary-50 text-primary-700 dark:bg-primary-500/15 dark:text-primary-300' : 'border-gray-200 dark:border-dark-700'"
+          >
+            <input v-model="importForm.group_ids" type="checkbox" :value="g.id" class="accent-primary-600" />
+            <span>{{ g.name }}</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div>
+          <label class="input-label">绑定代理</label>
+          <select v-model.number="importForm.proxy_id" class="input">
+            <option :value="0">不绑定（全局/直连）</option>
+            <option v-for="p in allProxies" :key="p.id" :value="p.id">
+              {{ p.name }} ({{ p.protocol }}://{{ p.host }}:{{ p.port }})
+            </option>
+          </select>
+        </div>
+        <div>
+          <label class="input-label">优先级（越小越优先）</label>
+          <input v-model.number="importForm.priority" type="number" min="1" class="input num" />
+        </div>
+        <div>
+          <label class="input-label">并发槽位</label>
+          <input v-model.number="importForm.concurrency" type="number" min="1" class="input num" />
+        </div>
+      </div>
+
+      <label class="inline-flex cursor-pointer items-center gap-2 text-xs text-gray-700 dark:text-dark-200">
+        <input v-model="importForm.update_existing" type="checkbox" class="h-4 w-4 accent-primary-600" />
+        <span>若存在相同 Account ID 或邮箱的账号，自动更新凭证而不是重复新建</span>
+      </label>
+    </div>
+
+    <template #footer>
+      <button type="button" class="btn-secondary btn-sm" @click="importOpen = false">取消</button>
+      <button
+        type="button"
+        class="btn-primary btn-sm"
+        :disabled="saving || !importForm.raw_json.trim() || !!importPreview.error"
+        @click="submitImport"
+      >
+        {{ saving ? '导入中...' : `确认导入${importPreview.items.length > 0 ? ` (${importPreview.items.length})` : ''}` }}
+      </button>
+    </template>
+  </BaseModal>
 
   <!-- Create / Edit Account Modal -->
   <BaseModal :show="modalOpen" :title="editingId ? '编辑上游账号' : '添加 ChatGPT 账号'" width="lg" @close="modalOpen = false">
@@ -199,19 +329,26 @@
       </div>
 
       <div>
-        <label class="input-label">{{ editingId ? 'Access Token（留空保持原凭证）' : 'Access Token *' }}</label>
+        <label class="input-label">{{ editingId ? 'Access Token（留空保持原凭证）' : 'Access Token *（也可直接粘贴 /api/auth/session JSON 自动解析）' }}</label>
         <textarea
           v-model.trim="form.access_token"
           rows="2"
           :required="!editingId"
-          placeholder="eyJhbGci..."
+          placeholder="eyJhbGci... 或直接粘贴 /api/auth/session JSON"
           class="input font-mono text-xs"
+          @input="tryAutoParseSessionInAccessToken"
         />
       </div>
 
-      <div>
-        <label class="input-label">Refresh Token（可选，用于自动续期）</label>
-        <textarea v-model.trim="form.refresh_token" rows="2" placeholder="rt_..." class="input font-mono text-xs" />
+      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div>
+          <label class="input-label">Refresh Token（可选，OAuth 自动续期）</label>
+          <textarea v-model.trim="form.refresh_token" rows="2" placeholder="rt_..." class="input font-mono text-xs" />
+        </div>
+        <div>
+          <label class="input-label">Session Token（可选，/api/auth/session 续期）</label>
+          <textarea v-model.trim="form.session_token" rows="2" placeholder="eyJhbGciOiJkaXIi..." class="input font-mono text-xs" />
+        </div>
       </div>
 
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -232,11 +369,11 @@
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-4">
         <div>
           <label class="input-label">优先级（越小越优先）</label>
-          <input v-model.number="form.priority" type="number" min="1" class="input" />
+          <input v-model.number="form.priority" type="number" min="1" class="input num" />
         </div>
         <div>
           <label class="input-label">并发槽位</label>
-          <input v-model.number="form.concurrency" type="number" min="1" class="input" />
+          <input v-model.number="form.concurrency" type="number" min="1" class="input num" />
         </div>
         <div>
           <label class="input-label">状态</label>
@@ -344,6 +481,7 @@ const form = reactive({
   email: '',
   access_token: '',
   refresh_token: '',
+  session_token: '',
   account_id: '',
   team_user_id: '',
   puid: '',
@@ -352,6 +490,166 @@ const form = reactive({
   status: 'active',
   schedulable: true,
 })
+
+const importOpen = ref(false)
+const importForm = reactive({
+  raw_json: '',
+  group_ids: [] as number[],
+  proxy_id: 0,
+  priority: 50,
+  concurrency: 3,
+  update_existing: true,
+})
+
+interface PreviewItem {
+  email: string
+  accountId: string
+  planType: string
+  structure: string
+  hasRefresh: boolean
+  hasSession: boolean
+}
+
+function parsePreviewEntry(obj: Record<string, unknown>): PreviewItem | null {
+  const tokens = (obj.tokens || {}) as Record<string, unknown>
+  const access = String(obj.accessToken || obj.access_token || tokens.access_token || '').trim()
+  if (!access) return null
+  const acc = (obj.account || {}) as Record<string, unknown>
+  const usr = (obj.user || {}) as Record<string, unknown>
+  return {
+    email: String(usr.email || obj.email || '').trim(),
+    accountId: String(acc.id || obj.account_id || tokens.account_id || '').trim(),
+    planType: String(acc.planType || '').trim(),
+    structure: String(acc.structure || '').trim(),
+    hasRefresh: Boolean(obj.refreshToken || obj.refresh_token || tokens.refresh_token),
+    hasSession: Boolean(obj.sessionToken || obj.session_token),
+  }
+}
+
+const importPreview = computed<{ items: PreviewItem[]; error: string }>(() => {
+  const raw = importForm.raw_json.trim()
+  if (!raw) return { items: [], error: '' }
+  try {
+    let objs: Record<string, unknown>[] = []
+    if (raw.startsWith('[')) {
+      const arr = JSON.parse(raw)
+      if (!Array.isArray(arr)) return { items: [], error: 'JSON 数组格式不正确' }
+      objs = arr
+    } else {
+      try {
+        objs = [JSON.parse(raw)]
+      } catch {
+        // NDJSON line-by-line
+        objs = raw
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      }
+    }
+    const parsed: PreviewItem[] = []
+    for (let i = 0; i < objs.length; i++) {
+      const p = parsePreviewEntry(objs[i] || {})
+      if (!p) return { items: [], error: `第 ${i + 1} 条缺少 accessToken / access_token 字段` }
+      parsed.push(p)
+    }
+    return { items: parsed, error: parsed.length === 0 ? '未找到有效账号对象' : '' }
+  } catch {
+    return { items: [], error: 'JSON 语法无效，请粘贴完整的 /api/auth/session 响应内容' }
+  }
+})
+
+function tryAutoParseSessionInAccessToken() {
+  const raw = form.access_token.trim()
+  if (!raw.startsWith('{') || !raw.endsWith('}')) return
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>
+    const tokens = (obj.tokens || {}) as Record<string, unknown>
+    const access = String(obj.accessToken || obj.access_token || tokens.access_token || '').trim()
+    if (!access) return
+    const acc = (obj.account || {}) as Record<string, unknown>
+    const usr = (obj.user || {}) as Record<string, unknown>
+    form.access_token = access
+    const rt = String(obj.refreshToken || obj.refresh_token || tokens.refresh_token || '').trim()
+    if (rt) form.refresh_token = rt
+    const st = String(obj.sessionToken || obj.session_token || '').trim()
+    if (st) form.session_token = st
+    const email = String(usr.email || obj.email || '').trim()
+    if (email) {
+      form.email = email
+      if (!form.name) form.name = email
+    }
+    const accId = String(acc.id || obj.account_id || tokens.account_id || '').trim()
+    if (accId) {
+      form.account_id = accId
+      const structure = String(acc.structure || '').toLowerCase()
+      const planType = String(acc.planType || '').toLowerCase()
+      if (structure === 'workspace' || planType === 'team' || planType === 'enterprise') {
+        form.team_user_id = accId
+      }
+    }
+    const plan = String(acc.planType || '').trim()
+    const struct = String(acc.structure || '').trim()
+    if (!form.notes && plan) {
+      form.notes = struct ? `${plan} · ${struct}` : plan
+    }
+    toast.success('已自动识别并填充 ChatGPT Session 凭证')
+  } catch {
+    // not valid JSON yet
+  }
+}
+
+function openImport() {
+  Object.assign(importForm, {
+    raw_json: '',
+    group_ids: allGroups.value[0] ? [allGroups.value[0].id] : [],
+    proxy_id: 0,
+    priority: 50,
+    concurrency: 3,
+    update_existing: true,
+  })
+  importOpen.value = true
+}
+
+function onImportFileSelect(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    if (typeof reader.result === 'string') {
+      importForm.raw_json = reader.result
+    }
+  }
+  reader.readAsText(file)
+  input.value = ''
+}
+
+async function submitImport() {
+  if (!importForm.raw_json.trim() || importPreview.value.error) return
+  saving.value = true
+  try {
+    const res = await adminApi.importAccounts({
+      raw_json: importForm.raw_json,
+      group_ids: importForm.group_ids,
+      proxy_id: importForm.proxy_id,
+      priority: importForm.priority,
+      concurrency: importForm.concurrency,
+      update_existing: importForm.update_existing,
+    })
+    const parts: string[] = []
+    if (res.created > 0) parts.push(`新增 ${res.created} 个`)
+    if (res.updated > 0) parts.push(`更新 ${res.updated} 个`)
+    if (res.errors?.length) parts.push(`失败 ${res.errors.length} 个`)
+    toast.success(`导入完成：${parts.join('，') || '已完成'}`)
+    importOpen.value = false
+    await load(1)
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '导入失败')
+  } finally {
+    saving.value = false
+  }
+}
 
 const batchModalOpen = ref(false)
 const batchForm = reactive({ proxy_id: -1, group_ids: [] as number[] })
@@ -399,6 +697,7 @@ function openCreate() {
     email: '',
     access_token: '',
     refresh_token: '',
+    session_token: '',
     account_id: '',
     team_user_id: '',
     puid: '',
@@ -421,6 +720,7 @@ function openEdit(a: Account) {
     email: a.email || '',
     access_token: '',
     refresh_token: '',
+    session_token: '',
     account_id: a.account_id || '',
     team_user_id: a.team_user_id || '',
     puid: a.puid || '',
@@ -452,6 +752,7 @@ async function saveAccount() {
     }
     if (form.access_token) payload.access_token = form.access_token
     if (form.refresh_token) payload.refresh_token = form.refresh_token
+    if (form.session_token) payload.session_token = form.session_token
 
     if (editingId.value) {
       await adminApi.updateAccount(editingId.value, payload)
@@ -500,21 +801,33 @@ async function refreshAcc(a: Account) {
 }
 
 async function clearErr(a: Account) {
-  await adminApi.clearAccountError(a.id)
-  toast.success('已清除异常状态')
-  await load()
+  try {
+    await adminApi.clearAccountError(a.id)
+    toast.success('已清除异常状态')
+    await load()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '操作失败')
+  }
 }
 
 async function clearRL(a: Account) {
-  await adminApi.clearAccountRateLimit(a.id)
-  toast.success('已解除限流冷却')
-  await load()
+  try {
+    await adminApi.clearAccountRateLimit(a.id)
+    toast.success('已解除限流冷却')
+    await load()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '操作失败')
+  }
 }
 
 async function toggleSchedulable(a: Account) {
-  await adminApi.setAccountSchedulable(a.id, !a.schedulable)
-  toast.success(a.schedulable ? '已暂停调度' : '已恢复调度')
-  await load()
+  try {
+    await adminApi.setAccountSchedulable(a.id, !a.schedulable)
+    toast.success(a.schedulable ? '已暂停调度' : '已恢复调度')
+    await load()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '操作失败')
+  }
 }
 
 async function submitBatchUpdate() {

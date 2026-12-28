@@ -143,6 +143,7 @@ export interface Account {
   last_used_at?: string | null
   has_access_token?: boolean
   has_refresh_token?: boolean
+  has_session_token?: boolean
   token_preview?: string
   created_at: string
   updated_at: string

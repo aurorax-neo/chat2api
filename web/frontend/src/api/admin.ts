@@ -64,6 +64,19 @@ export const adminApi = {
     group_id?: number
   }) => http.get<PageResult<Account>>('/api/v1/admin/accounts', params),
   createAccount: (payload: Record<string, unknown>) => http.post<Account>('/api/v1/admin/accounts', payload),
+  importAccounts: (payload: {
+    raw_json: string
+    group_ids?: number[]
+    proxy_id?: number
+    priority?: number
+    concurrency?: number
+    notes?: string
+    update_existing?: boolean
+  }) =>
+    http.post<{ created: number; updated: number; errors: string[]; accounts: Account[] }>(
+      '/api/v1/admin/accounts/import',
+      payload,
+    ),
   updateAccount: (id: number, payload: Record<string, unknown>) =>
     http.put<Account>(`/api/v1/admin/accounts/${id}`, payload),
   deleteAccount: (id: number) => http.delete<{ deleted: boolean }>(`/api/v1/admin/accounts/${id}`),

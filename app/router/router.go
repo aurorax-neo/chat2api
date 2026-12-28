@@ -171,6 +171,7 @@ func NewEngine() *gin.Engine {
 			// Accounts
 			adm.GET("/accounts", service.V1AdminListAccounts)
 			adm.POST("/accounts", service.V1AdminCreateAccount)
+			adm.POST("/accounts/import", service.V1AdminImportAccounts)
 			adm.POST("/accounts/batch-delete", service.V1AdminBatchDeleteAccounts)
 			adm.POST("/accounts/batch-update", service.V1AdminBatchUpdateAccounts)
 			adm.GET("/accounts/:id", service.V1AdminGetAccount)
