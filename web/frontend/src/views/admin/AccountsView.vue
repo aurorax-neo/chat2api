@@ -240,7 +240,7 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-3">
         <div>
           <label class="input-label">绑定代理</label>
           <select v-model.number="importForm.proxy_id" class="input">
@@ -251,8 +251,8 @@
           </select>
         </div>
         <div>
-          <label class="input-label">优先级（越小越优先）</label>
-          <input v-model.number="importForm.priority" type="number" min="1" class="input num" />
+          <label class="input-label" title="数值越小越优先调度">优先级</label>
+          <input v-model.number="importForm.priority" type="number" min="1" placeholder="越小越优先" class="input num" />
         </div>
         <div>
           <label class="input-label">并发槽位</label>
@@ -282,7 +282,7 @@
   <!-- Create / Edit Account Modal -->
   <BaseModal :show="modalOpen" :title="editingId ? '编辑上游账号' : '添加 ChatGPT 账号'" width="lg" @close="modalOpen = false">
     <form class="space-y-4" @submit.prevent="saveAccount">
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label">账号名称</label>
           <input v-model.trim="form.name" type="text" placeholder="留空自动使用邮箱或随机名" class="input" />
@@ -312,7 +312,7 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label">绑定代理</label>
           <select v-model.number="form.proxy_id" class="input">
@@ -323,8 +323,8 @@
           </select>
         </div>
         <div>
-          <label class="input-label">关联邮箱（可选）</label>
-          <input v-model.trim="form.email" type="email" placeholder="account@example.com" class="input" />
+          <label class="input-label">关联邮箱</label>
+          <input v-model.trim="form.email" type="email" placeholder="account@example.com（可选）" class="input" />
         </div>
       </div>
 
@@ -340,36 +340,36 @@
         />
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
-          <label class="input-label">Refresh Token（可选，OAuth 自动续期）</label>
-          <textarea v-model.trim="form.refresh_token" rows="2" placeholder="rt_..." class="input font-mono text-xs" />
+          <label class="input-label" title="可选，用于 OAuth 自动续期">Refresh Token</label>
+          <textarea v-model.trim="form.refresh_token" rows="2" placeholder="rt_...（可选，OAuth 自动续期）" class="input font-mono text-xs" />
         </div>
         <div>
-          <label class="input-label">Session Token（可选，/api/auth/session 续期）</label>
-          <textarea v-model.trim="form.session_token" rows="2" placeholder="eyJhbGciOiJkaXIi..." class="input font-mono text-xs" />
+          <label class="input-label" title="可选，用于 /api/auth/session 续期">Session Token</label>
+          <textarea v-model.trim="form.session_token" rows="2" placeholder="eyJhbGciOiJkaXIi...（可选，Session 自动续期）" class="input font-mono text-xs" />
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-3">
         <div>
-          <label class="input-label">Team User ID (Chatgpt-Account-Id)</label>
-          <input v-model.trim="form.team_user_id" type="text" class="input font-mono text-xs" />
+          <label class="input-label" title="Chatgpt-Account-Id">Team User ID</label>
+          <input v-model.trim="form.team_user_id" type="text" placeholder="Chatgpt-Account-Id" class="input font-mono text-xs" />
         </div>
         <div>
           <label class="input-label">PUID Cookie</label>
-          <input v-model.trim="form.puid" type="text" class="input font-mono text-xs" />
+          <input v-model.trim="form.puid" type="text" placeholder="_puid（可选）" class="input font-mono text-xs" />
         </div>
         <div>
           <label class="input-label">Account ID</label>
-          <input v-model.trim="form.account_id" type="text" class="input font-mono text-xs" />
+          <input v-model.trim="form.account_id" type="text" placeholder="UUID（可选）" class="input font-mono text-xs" />
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-4">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-4">
         <div>
-          <label class="input-label">优先级（越小越优先）</label>
-          <input v-model.number="form.priority" type="number" min="1" class="input num" />
+          <label class="input-label" title="数值越小越优先调度">优先级</label>
+          <input v-model.number="form.priority" type="number" min="1" placeholder="越小越优先" class="input num" />
         </div>
         <div>
           <label class="input-label">并发槽位</label>
@@ -382,8 +382,9 @@
             <option value="inactive">停用</option>
           </select>
         </div>
-        <div class="flex items-end pb-2">
-          <label class="inline-flex cursor-pointer items-center gap-2 text-xs">
+        <div>
+          <label class="input-label">调度控制</label>
+          <label class="check-field">
             <input v-model="form.schedulable" type="checkbox" class="h-4 w-4 accent-primary-600" />
             <span>允许调度</span>
           </label>

@@ -118,7 +118,7 @@
   <!-- Create / Edit Proxy Modal -->
   <BaseModal :show="modalOpen" :title="editingId ? '编辑代理' : '添加代理'" width="md" @close="modalOpen = false">
     <form class="space-y-4" @submit.prevent="saveProxy">
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label">代理名称</label>
           <input v-model.trim="form.name" type="text" placeholder="例如：日本住宅-01" class="input" />
@@ -134,25 +134,25 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-3 gap-4">
+      <div class="grid grid-cols-3 items-end gap-4">
         <div class="col-span-2">
           <label class="input-label">主机地址 *</label>
           <input v-model.trim="form.host" type="text" required placeholder="127.0.0.1 或 proxy.example.com" class="input font-mono" />
         </div>
         <div>
           <label class="input-label">端口 *</label>
-          <input v-model.number="form.port" type="number" required min="1" max="65535" class="input font-mono" />
+          <input v-model.number="form.port" type="number" required min="1" max="65535" class="input num font-mono" />
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
-          <label class="input-label">用户名（可选）</label>
-          <input v-model.trim="form.username" type="text" class="input" />
+          <label class="input-label">用户名</label>
+          <input v-model.trim="form.username" type="text" placeholder="可选" class="input" />
         </div>
         <div>
-          <label class="input-label">密码（可选）</label>
-          <input v-model="form.password" type="password" class="input" />
+          <label class="input-label">密码</label>
+          <input v-model="form.password" type="password" placeholder="可选" class="input" />
         </div>
       </div>
 

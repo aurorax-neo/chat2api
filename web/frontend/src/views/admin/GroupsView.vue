@@ -123,18 +123,18 @@
         <input v-model.trim="form.description" type="text" placeholder="给用户或管理员看的分组用途说明" class="input" />
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-4">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-4">
         <div>
           <label class="input-label">费率倍率</label>
-          <input v-model.number="form.rate_multiplier" type="number" step="0.1" min="0.1" class="input" />
+          <input v-model.number="form.rate_multiplier" type="number" step="0.1" min="0.1" class="input num" />
         </div>
         <div>
-          <label class="input-label">RPM 限流（0=不限）</label>
-          <input v-model.number="form.rpm_limit" type="number" min="0" class="input" />
+          <label class="input-label">RPM 限流</label>
+          <input v-model.number="form.rpm_limit" type="number" min="0" placeholder="0 表示不限" class="input num" />
         </div>
         <div>
           <label class="input-label">排序值</label>
-          <input v-model.number="form.sort_order" type="number" class="input" />
+          <input v-model.number="form.sort_order" type="number" class="input num" />
         </div>
         <div>
           <label class="input-label">状态</label>
@@ -145,7 +145,7 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label">计费模式</label>
           <select v-model="form.subscription_type" class="input">
@@ -153,10 +153,11 @@
             <option value="subscription">subscription（仅限分组订阅制）</option>
           </select>
         </div>
-        <div class="flex items-end pb-2">
-          <label class="inline-flex cursor-pointer items-center gap-2 text-sm text-gray-700 dark:text-dark-200">
+        <div>
+          <label class="input-label">访问隔离</label>
+          <label class="check-field">
             <input v-model="form.is_exclusive" type="checkbox" class="h-4 w-4 accent-primary-600" />
-            <span>设为独占分组（仅明确授权的用户可见）</span>
+            <span class="truncate">设为独占分组（仅授权用户可见）</span>
           </label>
         </div>
       </div>

@@ -137,7 +137,7 @@
     @close="modalOpen = false"
   >
     <form class="space-y-4" @submit.prevent="saveKey">
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label">名称 *</label>
           <input v-model.trim="form.name" type="text" required placeholder="例如：Codex CLI / 生产服务" class="input" />
@@ -157,37 +157,37 @@
         <input v-model.trim="form.custom_key" type="text" placeholder="至少 16 位字符，留空自动生成" class="input font-mono" />
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div class="grid grid-cols-1 items-end gap-4" :class="editingId ? 'sm:grid-cols-2' : 'sm:grid-cols-3'">
         <div>
-          <label class="input-label">美元总额度（0=不限）</label>
-          <input v-model.number="form.quota" type="number" step="0.01" min="0" class="input" />
+          <label class="input-label" title="0 表示不限制">美元总额度 (USD)</label>
+          <input v-model.number="form.quota" type="number" step="0.01" min="0" placeholder="0 表示不限" class="input num" />
         </div>
         <div>
-          <label class="input-label">Token 总额度（0=不限）</label>
-          <input v-model.number="form.quota_tokens" type="number" min="0" class="input" />
+          <label class="input-label" title="0 表示不限制">Token 总额度</label>
+          <input v-model.number="form.quota_tokens" type="number" min="0" placeholder="0 表示不限" class="input num" />
         </div>
         <div v-if="!editingId">
-          <label class="input-label">有效天数（0=永不过期）</label>
-          <input v-model.number="form.expires_in_days" type="number" min="0" class="input" />
+          <label class="input-label" title="0 表示永不过期">有效天数</label>
+          <input v-model.number="form.expires_in_days" type="number" min="0" placeholder="0 表示永久" class="input num" />
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-3">
         <div>
-          <label class="input-label">5h 限额 USD（0=不限）</label>
-          <input v-model.number="form.rate_limit_5h" type="number" step="0.01" min="0" class="input" />
+          <label class="input-label" title="0 表示不限制">5h 限额 (USD)</label>
+          <input v-model.number="form.rate_limit_5h" type="number" step="0.01" min="0" placeholder="0 表示不限" class="input num" />
         </div>
         <div>
-          <label class="input-label">24h 限额 USD（0=不限）</label>
-          <input v-model.number="form.rate_limit_1d" type="number" step="0.01" min="0" class="input" />
+          <label class="input-label" title="0 表示不限制">24h 限额 (USD)</label>
+          <input v-model.number="form.rate_limit_1d" type="number" step="0.01" min="0" placeholder="0 表示不限" class="input num" />
         </div>
         <div>
-          <label class="input-label">7d 限额 USD（0=不限）</label>
-          <input v-model.number="form.rate_limit_7d" type="number" step="0.01" min="0" class="input" />
+          <label class="input-label" title="0 表示不限制">7d 限额 (USD)</label>
+          <input v-model.number="form.rate_limit_7d" type="number" step="0.01" min="0" placeholder="0 表示不限" class="input num" />
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label">IP 白名单（每行一个 IP 或 CIDR）</label>
           <textarea v-model="form.ip_whitelist_text" rows="2" placeholder="例如 10.0.0.0/8" class="input font-mono text-xs" />

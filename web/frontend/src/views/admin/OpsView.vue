@@ -110,7 +110,7 @@
 
     <!-- Audit Logs -->
     <div v-else class="card overflow-hidden">
-      <div class="flex items-center gap-3 border-b border-gray-100 bg-gray-50/50 px-5 py-3.5 dark:border-dark-800 dark:bg-dark-800/30">
+      <div class="filter-bar flex flex-wrap items-center gap-3 border-b border-gray-100 bg-gray-50/50 px-5 py-3.5 dark:border-dark-800 dark:bg-dark-800/30">
         <input v-model.trim="auditSearch" type="text" placeholder="搜索操作人、动作或目标..." class="input max-w-xs" @keyup.enter="loadAudits(1)" />
         <button type="button" class="btn-secondary btn-sm" @click="loadAudits(1)">查询</button>
       </div>
@@ -179,7 +179,7 @@
         <label class="input-label">关键词或正则 *</label>
         <input v-model.trim="modForm.pattern" type="text" required class="input font-mono" />
       </div>
-      <div class="grid grid-cols-2 gap-3">
+      <div class="grid grid-cols-2 items-end gap-3">
         <div>
           <label class="input-label">处置动作</label>
           <select v-model="modForm.action" class="input">
@@ -188,9 +188,10 @@
             <option value="flag">仅标记 (flag)</option>
           </select>
         </div>
-        <div class="flex items-end pb-2">
-          <label class="inline-flex cursor-pointer items-center gap-2 text-xs">
-            <input v-model="modForm.is_regex" type="checkbox" class="accent-primary-600" />
+        <div>
+          <label class="input-label">匹配方式</label>
+          <label class="check-field">
+            <input v-model="modForm.is_regex" type="checkbox" class="h-4 w-4 accent-primary-600" />
             <span>正则表达式</span>
           </label>
         </div>

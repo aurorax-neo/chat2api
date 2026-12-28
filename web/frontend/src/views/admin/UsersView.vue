@@ -101,7 +101,7 @@
   <!-- Create / Edit User Modal -->
   <BaseModal :show="modalOpen" :title="editingId ? '编辑用户' : '新建用户'" width="lg" @close="modalOpen = false">
     <form class="space-y-4" @submit.prevent="saveUser">
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label">邮箱 *</label>
           <input v-model.trim="form.email" type="email" required class="input" />
@@ -112,18 +112,18 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
           <label class="input-label">{{ editingId ? '重置密码（留空不修改）' : '密码 *' }}</label>
           <input v-model="form.password" type="password" :required="!editingId" minlength="6" class="input" />
         </div>
         <div>
           <label class="input-label">并发上限</label>
-          <input v-model.number="form.concurrency" type="number" min="0" class="input" />
+          <input v-model.number="form.concurrency" type="number" min="0" class="input num" />
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div class="grid grid-cols-1 items-end gap-4" :class="editingId ? 'sm:grid-cols-2' : 'sm:grid-cols-3'">
         <div>
           <label class="input-label">角色</label>
           <select v-model="form.role" class="input">
@@ -140,7 +140,7 @@
         </div>
         <div v-if="!editingId">
           <label class="input-label">初始余额 (USD)</label>
-          <input v-model.number="form.balance" type="number" step="0.01" min="0" class="input" />
+          <input v-model.number="form.balance" type="number" step="0.01" min="0" class="input num" />
         </div>
       </div>
 

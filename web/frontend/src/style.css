@@ -57,10 +57,34 @@
   }
 
   .input {
-    @apply w-full rounded-xl border border-gray-200 bg-white px-3.5 py-2 text-sm text-gray-900 placeholder-gray-400 transition-colors focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-500 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-100 dark:placeholder-dark-500 dark:focus:border-primary-400 dark:disabled:bg-dark-800/60;
+    @apply w-full rounded-xl border border-gray-200 bg-white px-3.5 text-sm text-gray-900 placeholder-gray-400 transition-colors focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-500 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-100 dark:placeholder-dark-500 dark:focus:border-primary-400 dark:disabled:bg-dark-800/60;
+  }
+  input.input,
+  select.input {
+    @apply h-10 py-0;
+  }
+  textarea.input {
+    @apply py-2.5 leading-relaxed;
+  }
+  select.input {
+    @apply appearance-none pr-9;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3E%3Cpath stroke='%2364748b' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.6' d='M6 8l4 4 4-4'/%3E%3C/svg%3E");
+    background-position: right 0.75rem center;
+    background-repeat: no-repeat;
+    background-size: 1rem 1rem;
   }
   .input-label {
-    @apply mb-1.5 block text-xs font-medium text-gray-700 dark:text-dark-300;
+    @apply mb-1.5 block truncate text-xs font-medium leading-4 text-gray-700 dark:text-dark-300;
+  }
+  .check-field {
+    @apply flex h-10 cursor-pointer select-none items-center gap-2 rounded-xl border border-gray-200 bg-gray-50/70 px-3.5 text-sm text-gray-700 transition-colors hover:border-gray-300 dark:border-dark-700 dark:bg-dark-800/50 dark:text-dark-200 dark:hover:border-dark-600;
+  }
+  .filter-bar .btn,
+  .filter-bar .btn-primary,
+  .filter-bar .btn-secondary,
+  .filter-bar .btn-ghost,
+  .filter-bar .btn-danger-soft {
+    @apply h-10 rounded-xl px-4 py-0 text-sm;
   }
 
   .card {

@@ -46,7 +46,7 @@
       </div>
 
       <div class="card overflow-hidden">
-        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 bg-gray-50/50 px-5 py-3.5 dark:border-dark-800 dark:bg-dark-800/30">
+        <div class="filter-bar flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 bg-gray-50/50 px-5 py-3.5 dark:border-dark-800 dark:bg-dark-800/30">
           <div class="flex flex-wrap items-center gap-2">
             <input v-model.trim="rFilters.search" type="text" placeholder="搜索码或备注..." class="input w-48" @keyup.enter="loadRedeem(1)" />
             <select v-model="rFilters.type" class="input w-36" @change="loadRedeem(1)">
@@ -170,7 +170,7 @@
   <!-- Generate Redeem Modal -->
   <BaseModal :show="genOpen" title="批量生成兑换码" width="md" @close="genOpen = false">
     <form class="space-y-4" @submit.prevent="submitGenerate">
-      <div class="grid grid-cols-2 gap-4">
+      <div class="grid grid-cols-2 items-end gap-4">
         <div>
           <label class="input-label">类型</label>
           <select v-model="genForm.type" class="input">
@@ -182,16 +182,16 @@
         </div>
         <div>
           <label class="input-label">生成数量（1-200）</label>
-          <input v-model.number="genForm.count" type="number" min="1" max="200" class="input" />
+          <input v-model.number="genForm.count" type="number" min="1" max="200" class="input num" />
         </div>
       </div>
 
       <div v-if="genForm.type === 'balance' || genForm.type === 'concurrency'">
         <label class="input-label">{{ genForm.type === 'balance' ? '面值 (USD)' : '增加并发数' }}</label>
-        <input v-model.number="genForm.value" type="number" step="0.01" min="0.01" class="input" />
+        <input v-model.number="genForm.value" type="number" step="0.01" min="0.01" class="input num" />
       </div>
 
-      <div v-if="genForm.type === 'subscription'" class="grid grid-cols-2 gap-4">
+      <div v-if="genForm.type === 'subscription'" class="grid grid-cols-2 items-end gap-4">
         <div>
           <label class="input-label">绑定分组</label>
           <select v-model.number="genForm.group_id" class="input">
@@ -200,13 +200,13 @@
         </div>
         <div>
           <label class="input-label">有效天数</label>
-          <input v-model.number="genForm.validity_days" type="number" min="1" class="input" />
+          <input v-model.number="genForm.validity_days" type="number" min="1" class="input num" />
         </div>
       </div>
 
-      <div class="grid grid-cols-2 gap-4">
+      <div class="grid grid-cols-2 items-end gap-4">
         <div>
-          <label class="input-label">前缀（可选）</label>
+          <label class="input-label">前缀</label>
           <input v-model.trim="genForm.prefix" type="text" placeholder="默认 RC / SUB / INV" class="input font-mono uppercase" />
         </div>
         <div>

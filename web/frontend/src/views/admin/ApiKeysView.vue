@@ -107,14 +107,14 @@
         <label class="input-label">密钥名称 *</label>
         <input v-model.trim="form.name" type="text" required class="input" />
       </div>
-      <div class="grid grid-cols-2 gap-3">
+      <div class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
         <div>
-          <label class="input-label">USD 额度（0=不限）</label>
-          <input v-model.number="form.quota" type="number" step="0.01" min="0" class="input" />
+          <label class="input-label" title="0 表示不限制">USD 额度</label>
+          <input v-model.number="form.quota" type="number" step="0.01" min="0" placeholder="0 表示不限" class="input num" />
         </div>
         <div>
-          <label class="input-label">有效天数（0=永久）</label>
-          <input v-model.number="form.expires_in_days" type="number" min="0" class="input" />
+          <label class="input-label" title="0 表示永久有效">有效天数</label>
+          <input v-model.number="form.expires_in_days" type="number" min="0" placeholder="0 表示永久" class="input num" />
         </div>
       </div>
     </form>

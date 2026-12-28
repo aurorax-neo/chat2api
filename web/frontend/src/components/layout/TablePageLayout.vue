@@ -18,7 +18,7 @@
     <div class="card overflow-hidden">
       <div
         v-if="$slots.filters"
-        class="flex flex-wrap items-center gap-3 border-b border-gray-100 bg-gray-50/50 px-5 py-3.5 dark:border-dark-800 dark:bg-dark-800/30"
+        class="filter-bar flex flex-wrap items-center gap-3 border-b border-gray-100 bg-gray-50/50 px-5 py-3.5 dark:border-dark-800 dark:bg-dark-800/30"
       >
         <slot name="filters" />
       </div>
