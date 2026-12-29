@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"chat2api/app/common"
 	"chat2api/app/store"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -74,19 +76,28 @@ func SendSMTPMail(cfg store.SystemSettings, to, subject, body string) error {
 	}
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	safeDial := common.SafeDialContext(dialer)
+	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
 	var client *smtp.Client
 	if port == 465 && cfg.SMTPUseTLS {
-		conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		rawConn, err := safeDial(dialCtx, "tcp", addr)
 		if err != nil {
 			return fmt.Errorf("smtp tls dial failed: %w", err)
 		}
-		client, err = smtp.NewClient(conn, host)
+		tlsConn := tls.Client(rawConn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+			_ = rawConn.Close()
+			return fmt.Errorf("smtp tls handshake failed: %w", err)
+		}
+		client, err = smtp.NewClient(tlsConn, host)
 		if err != nil {
-			_ = conn.Close()
+			_ = tlsConn.Close()
 			return err
 		}
 	} else {
-		conn, err := dialer.Dial("tcp", addr)
+		conn, err := safeDial(dialCtx, "tcp", addr)
 		if err != nil {
 			return fmt.Errorf("smtp dial failed: %w", err)
 		}
@@ -96,11 +107,14 @@ func SendSMTPMail(cfg store.SystemSettings, to, subject, body string) error {
 			return err
 		}
 		if cfg.SMTPUseTLS {
-			if ok, _ := client.Extension("STARTTLS"); ok {
-				if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-					_ = client.Close()
-					return fmt.Errorf("smtp starttls failed: %w", err)
-				}
+			ok, _ := client.Extension("STARTTLS")
+			if !ok {
+				_ = client.Close()
+				return fmt.Errorf("smtp server does not support STARTTLS while smtp_use_tls is enabled")
+			}
+			if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+				_ = client.Close()
+				return fmt.Errorf("smtp starttls failed: %w", err)
 			}
 		}
 	}

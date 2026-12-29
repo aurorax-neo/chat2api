@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "id": "openai-compat",
+  "kind": "openai-compat",
+  "display_name": "OpenAI Compatible",
+  "version": "1.0.0",
+  "description": "兼容任意 OpenAI Chat Completions / Responses API 上游平台、中转站与本地推理引擎（vLLM / Ollama / LiteLLM）",
+  "author": "chat2api",
+  "license": "MIT",
+  "runtime": "process",
+  "entrypoint": "openai-compat",
+  "min_host_version": "1.0.0",
+  "capabilities": {
+    "responses": true,
+    "chat": true,
+    "streaming": true,
+    "tools": true,
+    "images": false,
+    "refresh": false,
+    "models": true
+  },
+  "config_schema": [
+    {
+      "key": "default_base_url",
+      "label": "默认上游 Base URL",
+      "type": "url",
+      "default": "https://api.openai.com/v1",
+      "placeholder": "https://api.openai.com/v1",
+      "description": "账号未单独填写 Base URL 时使用的默认上游端点"
+    },
+    {
+      "key": "default_wire_mode",
+      "label": "默认上游协议模式",
+      "type": "select",
+      "default": "chat_completions",
+      "description": "支持在账号级单独覆盖，便于混用标准中转站与原生 Responses 上游",
+      "options": [
+        {
+          "label": "Chat Completions (/chat/completions)",
+          "value": "chat_completions"
+        },
+        {
+          "label": "Responses API (/responses)",
+          "value": "responses"
+        }
+      ]
+    },
+    {
+      "key": "timeout_sec",
+      "label": "非流式请求超时（秒）",
+      "type": "number",
+      "default": 180,
+      "placeholder": "180"
+    }
+  ],
+  "credential_schema": [
+    {
+      "key": "access_token",
+      "label": "API Key",
+      "type": "password",
+      "required": true,
+      "secret": true,
+      "target": "access_token",
+      "placeholder": "sk-..."
+    },
+    {
+      "key": "base_url",
+      "label": "上游 Base URL（可选覆盖）",
+      "type": "url",
+      "required": false,
+      "target": "base_url",
+      "placeholder": "留空使用插件默认 Base URL"
+    },
+    {
+      "key": "wire_mode",
+      "label": "上游协议覆盖",
+      "type": "select",
+      "required": false,
+      "target": "extra",
+      "options": [
+        {
+          "label": "跟随插件默认",
+          "value": ""
+        },
+        {
+          "label": "Chat Completions (/chat/completions)",
+          "value": "chat_completions"
+        },
+        {
+          "label": "Responses API (/responses)",
+          "value": "responses"
+        }
+      ]
+    },
+    {
+      "key": "organization",
+      "label": "OpenAI-Organization（可选）",
+      "type": "text",
+      "required": false,
+      "target": "extra",
+      "placeholder": "org-..."
+    },
+    {
+      "key": "extra_headers_json",
+      "label": "附加请求头 JSON（可选）",
+      "type": "textarea",
+      "required": false,
+      "target": "extra",
+      "placeholder": "{\"HTTP-Referer\":\"https://example.com\"}"
+    }
+  ]
+}

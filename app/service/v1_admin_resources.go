@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,17 +20,106 @@ import (
 func validateEnabledPlatform(raw string) (string, error) {
 	kind := platform.NormalizeKind(raw)
 	if !platform.IsEnabled(kind) {
-		return "", fmt.Errorf("platform %q is reserved and not currently enabled; only chatgpt is enabled", kind)
+		enabledList := make([]string, 0, 4)
+		for _, d := range platform.Descriptors() {
+			if d.Enabled {
+				enabledList = append(enabledList, string(d.Kind))
+			}
+		}
+		if len(enabledList) == 0 {
+			enabledList = []string{string(platform.ChatGPT)}
+		}
+		return "", fmt.Errorf("platform %q is not enabled (enabled platforms: %s)", kind, strings.Join(enabledList, ", "))
 	}
 	return string(kind), nil
 }
 
 type adminAccountView struct {
 	*store.Account
-	HasAccessToken  bool   `json:"has_access_token"`
-	HasRefreshToken bool   `json:"has_refresh_token"`
-	HasSessionToken bool   `json:"has_session_token"`
-	TokenPreview    string `json:"token_preview,omitempty"`
+	HasAccessToken        bool     `json:"has_access_token"`
+	HasRefreshToken       bool     `json:"has_refresh_token"`
+	HasSessionToken       bool     `json:"has_session_token"`
+	TokenPreview          string   `json:"token_preview,omitempty"`
+	SecretExtraConfigured []string `json:"secret_extra_configured,omitempty"`
+}
+
+func secretExtraFieldSet(plat string) map[string]bool {
+	desc, ok := platform.GetDescriptor(platform.NormalizeKind(plat))
+	if !ok || len(desc.CredentialSchema) == 0 {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, f := range desc.CredentialSchema {
+		target := strings.ToLower(strings.TrimSpace(f.Target))
+		if (target == "" || target == "extra") && (f.Secret || f.Type == "password") {
+			out[f.Key] = true
+		}
+	}
+	return out
+}
+
+func validateAccountCredentialsBySchema(plat string, in store.AccountInput) error {
+	if plat == store.PlatformChatGPT {
+		return nil
+	}
+	desc, ok := platform.GetDescriptor(platform.NormalizeKind(plat))
+	if !ok || len(desc.CredentialSchema) == 0 {
+		return nil
+	}
+	for _, f := range desc.CredentialSchema {
+		if !f.Required {
+			continue
+		}
+		var val string
+		switch strings.ToLower(strings.TrimSpace(f.Target)) {
+		case "access_token":
+			val = in.AccessToken
+		case "refresh_token":
+			val = in.RefreshToken
+		case "session_token":
+			val = in.SessionToken
+		case "base_url":
+			val = in.BaseURL
+		case "email":
+			val = in.Email
+		case "account_id":
+			val = in.AccountID
+		case "team_user_id":
+			val = in.TeamUserID
+		default:
+			if in.Extra != nil {
+				val = in.Extra[f.Key]
+			}
+		}
+		if strings.TrimSpace(val) == "" {
+			label := strings.TrimSpace(f.Label)
+			if label == "" {
+				label = f.Key
+			}
+			return fmt.Errorf("credential field %q (%s) is required for platform %s", label, f.Key, plat)
+		}
+	}
+	return nil
+}
+
+func mergeAccountSecretExtraOnUpdate(existing *store.Account, targetPlat string, incoming map[string]string) map[string]string {
+	if incoming == nil {
+		return nil
+	}
+	merged := make(map[string]string, len(incoming))
+	for k, v := range incoming {
+		merged[k] = v
+	}
+	secrets := secretExtraFieldSet(targetPlat)
+	if len(secrets) == 0 || existing == nil || len(existing.Extra) == 0 {
+		return merged
+	}
+	for k := range secrets {
+		if strings.TrimSpace(merged[k]) == "" && strings.TrimSpace(existing.Extra[k]) != "" {
+			merged[k] = existing.Extra[k]
+		}
+	}
+	return merged
 }
 
 func toAdminAccountView(a *store.Account) *adminAccountView {
@@ -44,12 +134,32 @@ func toAdminAccountView(a *store.Account) *adminAccountView {
 			preview = "****"
 		}
 	}
+	accView := a
+	var secretConfigured []string
+	if secrets := secretExtraFieldSet(a.Platform); len(secrets) > 0 && len(a.Extra) > 0 {
+		cp := *a
+		masked := make(map[string]string, len(a.Extra))
+		for k, v := range a.Extra {
+			if secrets[k] {
+				if strings.TrimSpace(v) != "" {
+					secretConfigured = append(secretConfigured, k)
+				}
+				masked[k] = ""
+			} else {
+				masked[k] = v
+			}
+		}
+		sort.Strings(secretConfigured)
+		cp.Extra = masked
+		accView = &cp
+	}
 	return &adminAccountView{
-		Account:         a,
-		HasAccessToken:  strings.TrimSpace(a.AccessToken) != "",
-		HasRefreshToken: strings.TrimSpace(a.RefreshToken) != "",
-		HasSessionToken: strings.TrimSpace(a.SessionToken) != "",
-		TokenPreview:    preview,
+		Account:               accView,
+		HasAccessToken:        strings.TrimSpace(a.AccessToken) != "",
+		HasRefreshToken:       strings.TrimSpace(a.RefreshToken) != "",
+		HasSessionToken:       strings.TrimSpace(a.SessionToken) != "",
+		TokenPreview:          preview,
+		SecretExtraConfigured: secretConfigured,
 	}
 }
 
@@ -494,11 +604,16 @@ func V1AdminCreateAccount(c *gin.Context) {
 		return
 	}
 	req.Platform = plat
+	if err := validateAccountCredentialsBySchema(plat, req); err != nil {
+		RespError(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	a, err := st.CreateAccount(req)
 	if err != nil {
 		RespStoreError(c, err)
 		return
 	}
+	InvalidatePluginModelsCache(a.Platform)
 	recordAdminAudit(c, "account.create", a.Name, fmt.Sprintf("id=%d platform=%s proxy_id=%d groups=%v", a.ID, a.Platform, a.ProxyID, a.GroupIDs))
 	RespSuccess(c, toAdminAccountView(a))
 }
@@ -512,11 +627,17 @@ func V1AdminUpdateAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
+	existing := st.GetAccount(id)
+	if existing == nil {
+		RespError(c, http.StatusNotFound, "account not found")
+		return
+	}
 	var req store.AccountUpdate
 	if err := c.ShouldBindJSON(&req); err != nil {
 		RespError(c, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	targetPlat := existing.Platform
 	if req.Platform != nil {
 		plat, err := validateEnabledPlatform(*req.Platform)
 		if err != nil {
@@ -524,12 +645,17 @@ func V1AdminUpdateAccount(c *gin.Context) {
 			return
 		}
 		req.Platform = &plat
+		targetPlat = plat
+	}
+	if req.Extra != nil {
+		req.Extra = mergeAccountSecretExtraOnUpdate(existing, targetPlat, req.Extra)
 	}
 	a, err := st.UpdateAccount(id, req)
 	if err != nil {
 		RespStoreError(c, err)
 		return
 	}
+	InvalidatePluginModelsCache(a.Platform)
 	recordAdminAudit(c, "account.update", a.Name, fmt.Sprintf("id=%d status=%s proxy_id=%d groups=%v", a.ID, a.Status, a.ProxyID, a.GroupIDs))
 	RespSuccess(c, toAdminAccountView(a))
 }
@@ -547,6 +673,8 @@ func V1AdminDeleteAccount(c *gin.Context) {
 		RespStoreError(c, err)
 		return
 	}
+	InvalidatePluginModelsCache("")
+	InvalidateUpstreamModelsCache()
 	recordAdminAudit(c, "account.delete", strconv.FormatInt(id, 10), "")
 	RespSuccess(c, gin.H{"deleted": true})
 }
@@ -565,6 +693,10 @@ func V1AdminTestAccount(c *gin.Context) {
 		RespError(c, http.StatusNotFound, "account not found")
 		return
 	}
+	if platform.NormalizeKind(acc.Platform) != platform.ChatGPT {
+		testExternalPluginAccount(c, st, acc)
+		return
+	}
 	appConf := conf.GetApp()
 	baseURL := strings.TrimRight(strings.TrimSpace(acc.BaseURL), "/")
 	if baseURL == "" {
@@ -573,24 +705,45 @@ func V1AdminTestAccount(c *gin.Context) {
 	if baseURL == "" {
 		baseURL = "https://chatgpt.com"
 	}
-	proxyURL := st.ProxyURL(acc.ProxyID)
-	if proxyURL == "" {
-		proxyURL = strings.TrimSpace(appConf.Proxy)
+	proxyURL, proxyErr := st.ResolveAccountProxyURL(acc, appConf.Proxy)
+	if proxyErr != nil {
+		errMsg := proxyErr.Error()
+		st.SetAccountError(id, errMsg)
+		updated := st.GetAccount(id)
+		recordAdminAudit(c, "account.test", acc.Name, fmt.Sprintf("ok=false refreshed=false latency_ms=0 err=%s", errMsg))
+		RespSuccess(c, gin.H{
+			"ok":         false,
+			"refreshed":  false,
+			"latency_ms": int64(0),
+			"error":      errMsg,
+			"account":    toAdminAccountView(updated),
+		})
+		return
 	}
 	probeOpts := chatgpt_backend.ProbeOptions{
-		BaseURL:    baseURL,
-		Proxy:      proxyURL,
-		DeviceID:   strings.TrimSpace(acc.Extra["device_id"]),
-		TeamUserID: strings.TrimSpace(acc.TeamUserID),
-		PUID:       strings.TrimSpace(acc.PUID),
-		Locale:     strings.TrimSpace(acc.Extra["locale"]),
+		BaseURL:      baseURL,
+		Proxy:        proxyURL,
+		DeviceID:     acc.EffectiveDeviceID(),
+		TeamUserID:   strings.TrimSpace(acc.TeamUserID),
+		PUID:         strings.TrimSpace(acc.PUID),
+		Locale:       strings.TrimSpace(acc.Extra["locale"]),
+		SessionToken: strings.TrimSpace(acc.SessionToken),
 	}
 	start := time.Now()
 	probeOK, probeErr := chatgpt_backend.ProbeAccountWithOptions(acc.AccessToken, probeOpts)
 	refreshed := false
 	var perr *chatgpt_backend.ProbeError
 	if errors.As(probeErr, &perr) && perr.IsAuthError() {
-		// 401 时若配置了 refresh_token 或 session_token，自动尝试续期并复测一次。
+		unlock := chatgpt_backend.LockAccountRefresh(id)
+		defer unlock()
+		if fresh := st.GetAccount(id); fresh != nil {
+			acc = fresh
+			if strings.TrimSpace(fresh.SessionToken) != "" {
+				probeOpts.SessionToken = strings.TrimSpace(fresh.SessionToken)
+			}
+		}
+		// 401 时优先尝试 refresh_token，若失败或未配置则回退尝试 session_token，续期后更新 probeOpts.SessionToken 再复测一次。
+		oauthRefreshed := false
 		if strings.TrimSpace(acc.RefreshToken) != "" {
 			if res, rerr := oauth.RefreshAccessToken(acc.RefreshToken, proxyURL); rerr == nil {
 				newAccess := strings.TrimPrefix(strings.TrimSpace(res.AccessToken), "Bearer ")
@@ -606,12 +759,17 @@ func V1AdminTestAccount(c *gin.Context) {
 					_ = st.UpdateAccountTokens(id, newAccess, nextRT, res.IDToken, exp)
 					probeOK, probeErr = chatgpt_backend.ProbeAccountWithOptions(newAccess, probeOpts)
 					refreshed = probeOK && probeErr == nil
+					oauthRefreshed = true
 				}
 			}
-		} else if strings.TrimSpace(acc.SessionToken) != "" {
+		}
+		if !oauthRefreshed && strings.TrimSpace(acc.SessionToken) != "" {
 			if newAccess, nextSession, exp, rerr := refreshChatGPTAccountViaSession(acc, baseURL, proxyURL, true); rerr == nil {
 				if newAccess != "" && newAccess != acc.AccessToken {
 					_ = st.UpdateAccountSessionTokens(id, newAccess, nextSession, exp)
+					if strings.TrimSpace(nextSession) != "" {
+						probeOpts.SessionToken = strings.TrimSpace(nextSession)
+					}
 					probeOK, probeErr = chatgpt_backend.ProbeAccountWithOptions(newAccess, probeOpts)
 					refreshed = probeOK && probeErr == nil
 				}
@@ -656,9 +814,19 @@ func V1AdminRefreshAccount(c *gin.Context) {
 		RespError(c, http.StatusNotFound, "account not found")
 		return
 	}
-	proxyURL := st.ProxyURL(acc.ProxyID)
-	if proxyURL == "" {
-		proxyURL = strings.TrimSpace(conf.GetApp().Proxy)
+	if platform.NormalizeKind(acc.Platform) != platform.ChatGPT {
+		refreshExternalPluginAccount(c, st, acc)
+		return
+	}
+	unlock := chatgpt_backend.LockAccountRefresh(id)
+	defer unlock()
+	if fresh := st.GetAccount(id); fresh != nil {
+		acc = fresh
+	}
+	proxyURL, proxyErr := st.ResolveAccountProxyURL(acc, conf.GetApp().Proxy)
+	if proxyErr != nil {
+		RespError(c, http.StatusBadRequest, proxyErr.Error())
+		return
 	}
 	if strings.TrimSpace(acc.RefreshToken) == "" {
 		if strings.TrimSpace(acc.SessionToken) == "" {
@@ -667,7 +835,9 @@ func V1AdminRefreshAccount(c *gin.Context) {
 		}
 		access, nextSession, exp, err := refreshChatGPTAccountViaSession(acc, acc.BaseURL, proxyURL, true)
 		if err != nil {
-			st.SetAccountError(id, err.Error())
+			if chatgpt_backend.IsTerminalRefreshError(err) {
+				st.SetAccountError(id, err.Error())
+			}
 			RespError(c, http.StatusBadGateway, "session refresh failed: "+err.Error())
 			return
 		}
@@ -681,7 +851,20 @@ func V1AdminRefreshAccount(c *gin.Context) {
 	}
 	res, err := oauth.RefreshAccessToken(acc.RefreshToken, proxyURL)
 	if err != nil {
-		st.SetAccountError(id, err.Error())
+		if strings.TrimSpace(acc.SessionToken) != "" {
+			if access, nextSession, exp, serr := refreshChatGPTAccountViaSession(acc, acc.BaseURL, proxyURL, true); serr == nil {
+				if uerr := st.UpdateAccountSessionTokens(id, access, nextSession, exp); uerr != nil {
+					RespStoreError(c, uerr)
+					return
+				}
+				recordAdminAudit(c, "account.refresh_session_fallback", acc.Name, fmt.Sprintf("expires_at=%d", exp))
+				RespSuccess(c, toAdminAccountView(st.GetAccount(id)))
+				return
+			}
+		}
+		if chatgpt_backend.IsTerminalRefreshError(err) {
+			st.SetAccountError(id, err.Error())
+		}
 		RespError(c, http.StatusBadGateway, "refresh failed: "+err.Error())
 		return
 	}
@@ -794,6 +977,8 @@ func V1AdminBatchDeleteAccounts(c *gin.Context) {
 		RespStoreError(c, err)
 		return
 	}
+	InvalidatePluginModelsCache("")
+	InvalidateUpstreamModelsCache()
 	recordAdminAudit(c, "account.batch_delete", fmt.Sprintf("%d accounts", n), "")
 	RespSuccess(c, gin.H{"deleted": n})
 }
@@ -828,6 +1013,8 @@ func V1AdminBatchUpdateAccounts(c *gin.Context) {
 		RespStoreError(c, err)
 		return
 	}
+	InvalidatePluginModelsCache("")
+	InvalidateUpstreamModelsCache()
 	recordAdminAudit(c, "account.batch_update", fmt.Sprintf("%d accounts", n), "")
 	RespSuccess(c, gin.H{"updated": n})
 }
@@ -1045,6 +1232,10 @@ func V1AdminCreateAPIKey(c *gin.Context) {
 		RespError(c, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if req.UserID > 0 && req.GroupID > 0 && !userCanUseGroup(st, req.UserID, req.GroupID) {
+		RespError(c, http.StatusForbidden, "target user does not have permission to use this group")
+		return
+	}
 	k, err := st.CreateAPIKey(req)
 	if err != nil {
 		RespStoreError(c, err)
@@ -1067,6 +1258,17 @@ func V1AdminUpdateAPIKey(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil {
 		RespError(c, http.StatusBadRequest, "invalid request body")
 		return
+	}
+	if req.GroupID != nil {
+		existing := st.GetAPIKey(id)
+		if existing == nil {
+			RespError(c, http.StatusNotFound, "api key not found")
+			return
+		}
+		if *req.GroupID > 0 && !userCanUseGroup(st, existing.UserID, *req.GroupID) {
+			RespError(c, http.StatusForbidden, "target user does not have permission to use this group")
+			return
+		}
 	}
 	k, err := st.UpdateAPIKey(id, req)
 	if err != nil {

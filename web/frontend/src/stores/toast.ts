@@ -27,9 +27,9 @@ export const useToastStore = defineStore('toast', () => {
   return {
     items,
     remove,
-    success: (msg: string) => push('success', msg),
-    error: (msg: string) => push('error', msg, 4500),
-    warning: (msg: string) => push('warning', msg, 4000),
-    info: (msg: string) => push('info', msg),
+    success: (msg: string) => push('success', msg, 3500),
+    error: (msg: string) => push('error', msg, 6500),
+    warning: (msg: string) => push('warning', msg, 4500),
+    info: (msg: string) => push('info', msg, 3500),
   }
 })

@@ -26,9 +26,14 @@ declare global {
 function loadScript(): Promise<void> {
   if (window.turnstile) return Promise.resolve()
   return new Promise((resolve, reject) => {
-    const existing = document.querySelector('script[data-turnstile="1"]')
+    const existing = document.querySelector<HTMLScriptElement>('script[data-turnstile="1"]')
     if (existing) {
-      existing.addEventListener('load', () => resolve())
+      if (existing.dataset.loaded === '1') {
+        resolve()
+        return
+      }
+      existing.addEventListener('load', () => resolve(), { once: true })
+      existing.addEventListener('error', () => reject(new Error('Failed to load Turnstile')), { once: true })
       return
     }
     const script = document.createElement('script')
@@ -36,8 +41,14 @@ function loadScript(): Promise<void> {
     script.async = true
     script.defer = true
     script.dataset.turnstile = '1'
-    script.onload = () => resolve()
-    script.onerror = () => reject(new Error('Failed to load Turnstile'))
+    script.onload = () => {
+      script.dataset.loaded = '1'
+      resolve()
+    }
+    script.onerror = () => {
+      script.remove()
+      reject(new Error('Failed to load Turnstile'))
+    }
     document.head.appendChild(script)
   })
 }

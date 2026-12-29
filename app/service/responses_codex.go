@@ -70,7 +70,11 @@ func runCodexImageResponses(c *gin.Context, apiReq *responses.ApiReq) error {
 			}
 			return runConversationImageResponses(c, apiReq, prompt, images, tool)
 		}
-		if handleResponseError(c, resp, accessToken) {
+		var storeAccID int64
+		if backend != nil {
+			storeAccID = backend.StoreAccountID
+		}
+		if handleResponseErrorWithAccount(c, resp, accessToken, storeAccID, apiReq.Model, apiReq.Stream) {
 			return nil
 		}
 	}
@@ -176,11 +180,21 @@ func sendCodexResponsesRequestWithBackend(c *gin.Context, payload codexResponses
 }
 
 func streamCodexResponses(c *gin.Context, resp *http.Response) error {
-	c.Header("Content-Type", "text/event-stream")
 	reader := bufio.NewReader(resp.Body)
+	wroteHeaders := false
+	ensureSSEHeaders := func() {
+		if !wroteHeaders {
+			c.Header("Content-Type", "text/event-stream")
+			c.Header("Cache-Control", "no-cache")
+			c.Header("Connection", "keep-alive")
+			c.Header("X-Accel-Buffering", "no")
+			wroteHeaders = true
+		}
+	}
+	var streamFailedErr error
 	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
+		line, err := readBoundedSSELine(reader, maxGatewaySSELineBytes)
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				break
 			}
@@ -188,48 +202,78 @@ func streamCodexResponses(c *gin.Context, resp *http.Response) error {
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "data: [DONE]" {
-			if _, err := c.Writer.WriteString("data: [DONE]\n\n"); err != nil {
-				return err
+			if wroteHeaders {
+				if _, werr := c.Writer.WriteString("data: [DONE]\n\n"); werr != nil {
+					return werr
+				}
 			}
 			break
 		}
 		if !strings.HasPrefix(trimmed, "data:") {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 		if payload == "" || payload == "[DONE]" {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
-		if !isPublicCodexResponseEvent(payload) {
+		evType, ok := publicCodexResponseEventType(payload)
+		if !ok {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
-		if _, err := c.Writer.WriteString("data: " + payload + "\n\n"); err != nil {
-			return err
+		ensureSSEHeaders()
+		if _, werr := c.Writer.WriteString("event: " + evType + "\ndata: " + payload + "\n\n"); werr != nil {
+			return werr
 		}
 		c.Writer.Flush()
+		if evType == "response.failed" {
+			streamFailedErr = fmt.Errorf("upstream codex stream emitted response.failed")
+		}
+		if err == io.EOF {
+			break
+		}
 	}
-	c.Writer.Flush()
+	if wroteHeaders {
+		c.Writer.Flush()
+	}
+	if streamFailedErr != nil {
+		c.Abort()
+		return streamFailedErr
+	}
 	return nil
 }
 
-func isPublicCodexResponseEvent(payload string) bool {
+func publicCodexResponseEventType(payload string) (string, bool) {
 	var event map[string]interface{}
 	if err := json.Unmarshal([]byte(payload), &event); err != nil {
-		return false
+		return "", false
 	}
 	eventType := responseStringValue(event["type"], "")
-	if eventType == "rate_limits.updated" {
-		return true
+	if eventType == "rate_limits.updated" || strings.HasPrefix(eventType, "response.") {
+		return eventType, true
 	}
-	return strings.HasPrefix(eventType, "response.")
+	return "", false
+}
+
+func isPublicCodexResponseEvent(payload string) bool {
+	_, ok := publicCodexResponseEventType(payload)
+	return ok
 }
 
 func collectCodexResponse(body io.Reader) (map[string]interface{}, error) {
 	reader := bufio.NewReader(body)
 	var completed map[string]interface{}
 	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
+		line, err := readBoundedSSELine(reader, maxGatewaySSELineBytes)
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				break
 			}

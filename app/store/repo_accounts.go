@@ -70,31 +70,53 @@ func (s *Store) hydrateAccounts(accounts []*Account) {
 		_ = rows.Close()
 	}
 	proxyMap := map[int64]*Proxy{}
-	for _, p := range s.ListAllProxies() {
-		proxyMap[p.ID] = p
+	if rows, err := s.db.Query(`SELECT ` + proxySelectCols + ` FROM proxies`); err == nil {
+		for rows.Next() {
+			if pr, err := scanProxy(rows); err == nil {
+				proxyMap[pr.ID] = pr
+			}
+		}
+		_ = rows.Close()
 	}
+
+	// 批量拉取 account_groups，消除 N+1 查询
+	placeholders := make([]string, 0, len(accounts))
+	idArgs := make([]any, 0, len(accounts))
 	for _, a := range accounts {
 		if a == nil {
 			continue
 		}
-		if rows, err := s.db.Query(`SELECT group_id FROM account_groups WHERE account_id = ? ORDER BY group_id ASC`, a.ID); err == nil {
-			ids := make([]int64, 0)
-			names := make([]string, 0)
+		placeholders = append(placeholders, "?")
+		idArgs = append(idArgs, a.ID)
+	}
+	groupIDsByAcc := make(map[int64][]int64, len(idArgs))
+	if len(idArgs) > 0 {
+		q := `SELECT account_id, group_id FROM account_groups WHERE account_id IN (` + strings.Join(placeholders, ",") + `) ORDER BY account_id ASC, group_id ASC`
+		if rows, err := s.db.Query(q, idArgs...); err == nil {
 			for rows.Next() {
-				var gid int64
-				if rows.Scan(&gid) == nil {
-					ids = append(ids, gid)
-					if n := groupNames[gid]; n != "" {
-						names = append(names, n)
-					}
+				var aid, gid int64
+				if rows.Scan(&aid, &gid) == nil {
+					groupIDsByAcc[aid] = append(groupIDsByAcc[aid], gid)
 				}
 			}
 			_ = rows.Close()
+		}
+	}
+
+	for _, a := range accounts {
+		if a == nil {
+			continue
+		}
+		if ids := groupIDsByAcc[a.ID]; len(ids) > 0 {
+			names := make([]string, 0, len(ids))
+			for _, gid := range ids {
+				if n := groupNames[gid]; n != "" {
+					names = append(names, n)
+				}
+			}
 			a.GroupIDs = ids
 			a.GroupNames = names
-			if len(ids) > 0 {
-				a.GroupID = ids[0]
-			}
+			a.GroupID = ids[0]
 		}
 		if a.ProxyID > 0 {
 			if pr, ok := proxyMap[a.ProxyID]; ok {
@@ -113,8 +135,8 @@ func (s *Store) ListAccountsPage(p PageParams) PageResult[*Account] {
 	var args []any
 	if q := strings.TrimSpace(p.Search); q != "" {
 		like := "%" + strings.ToLower(q) + "%"
-		where = append(where, `(lower(a.name) LIKE ? OR lower(a.notes) LIKE ? OR lower(a.credentials) LIKE ?)`)
-		args = append(args, like, like, like)
+		where = append(where, `(lower(a.name) LIKE ? OR lower(a.notes) LIKE ? OR lower(a.email) LIKE ? OR lower(a.account_id) LIKE ?)`)
+		args = append(args, like, like, like, like)
 	}
 	if st := strings.ToLower(strings.TrimSpace(p.Status)); st != "" {
 		where = append(where, `a.status = ?`)
@@ -140,13 +162,13 @@ func (s *Store) ListAccountsPage(p PageParams) PageResult[*Account] {
 	if err != nil {
 		return NewPageResult([]*Account{}, total, page, pageSize)
 	}
-	defer rows.Close()
 	items := make([]*Account, 0)
 	for rows.Next() {
 		if a, err := scanAccount(rows); err == nil {
 			items = append(items, a)
 		}
 	}
+	_ = rows.Close()
 	s.hydrateAccounts(items)
 	return NewPageResult(items, total, page, pageSize)
 }
@@ -156,23 +178,90 @@ func (s *Store) ListAccounts() []*Account {
 	return res.Items
 }
 
+const activeBoundProxySQL = `(a.proxy_id <= 0 OR EXISTS (SELECT 1 FROM proxies p WHERE p.id = a.proxy_id AND p.status = 'active'))`
+
 func (s *Store) ListActiveChatGPTAccounts() []*Account {
 	rows, err := s.db.Query(
-		`SELECT `+accountSelectCols+` FROM accounts a WHERE a.platform = ? AND a.status = ? AND a.schedulable = 1 ORDER BY a.priority ASC, a.id ASC`,
+		`SELECT `+accountSelectCols+` FROM accounts a WHERE a.platform = ? AND a.status = ? AND a.schedulable = 1 AND `+activeBoundProxySQL+` ORDER BY a.priority ASC, a.id ASC`,
 		PlatformChatGPT, StatusActive,
 	)
 	if err != nil {
 		return []*Account{}
 	}
-	defer rows.Close()
 	items := make([]*Account, 0)
 	for rows.Next() {
 		if a, err := scanAccount(rows); err == nil {
 			items = append(items, a)
 		}
 	}
+	_ = rows.Close()
 	s.hydrateAccounts(items)
 	return items
+}
+
+// ListSchedulableAccountsByPlatform 返回指定平台（及可选分组绑定）下所有处于活跃、可调度且未处于 429 冷却期的账号，按 priority 升序排列。
+func (s *Store) ListSchedulableAccountsByPlatform(kind string, groupID int64) []*Account {
+	plat := normalizePlatform(kind)
+	nowUnix := time.Now().Unix()
+	var rows *sql.Rows
+	var err error
+	if groupID > 0 {
+		rows, err = s.db.Query(
+			`SELECT `+accountSelectCols+` FROM accounts a
+			 WHERE a.platform = ? AND a.status = ? AND a.schedulable = 1 AND a.rate_limited_until <= ?
+			   AND `+activeBoundProxySQL+`
+			   AND (a.group_id = ? OR EXISTS (SELECT 1 FROM account_groups ag WHERE ag.account_id = a.id AND ag.group_id = ?))
+			 ORDER BY a.priority ASC, a.id ASC`,
+			plat, StatusActive, nowUnix, groupID, groupID,
+		)
+	} else {
+		rows, err = s.db.Query(
+			`SELECT `+accountSelectCols+` FROM accounts a
+			 WHERE a.platform = ? AND a.status = ? AND a.schedulable = 1 AND a.rate_limited_until <= ?
+			   AND `+activeBoundProxySQL+`
+			 ORDER BY a.priority ASC, a.id ASC`,
+			plat, StatusActive, nowUnix,
+		)
+	}
+	if err != nil {
+		return []*Account{}
+	}
+	items := make([]*Account, 0)
+	for rows.Next() {
+		if a, err := scanAccount(rows); err == nil {
+			items = append(items, a)
+		}
+	}
+	_ = rows.Close()
+	s.hydrateAccounts(items)
+	return items
+}
+
+// HasRateLimitedPlatformAccount 轻量检查指定平台/分组下是否存在活跃但处于 429 冷却期的账号，避免全表拉取。
+func (s *Store) HasRateLimitedPlatformAccount(kind string, groupID int64) bool {
+	plat := normalizePlatform(kind)
+	nowUnix := time.Now().Unix()
+	var hit int
+	var err error
+	if groupID > 0 {
+		err = s.db.QueryRow(
+			`SELECT 1 FROM accounts a
+			 WHERE a.platform = ? AND a.status = ? AND a.schedulable = 1 AND a.rate_limited_until > ?
+			   AND `+activeBoundProxySQL+`
+			   AND (a.group_id = ? OR EXISTS (SELECT 1 FROM account_groups ag WHERE ag.account_id = a.id AND ag.group_id = ?))
+			 LIMIT 1`,
+			plat, StatusActive, nowUnix, groupID, groupID,
+		).Scan(&hit)
+	} else {
+		err = s.db.QueryRow(
+			`SELECT 1 FROM accounts a
+			 WHERE a.platform = ? AND a.status = ? AND a.schedulable = 1 AND a.rate_limited_until > ?
+			   AND `+activeBoundProxySQL+`
+			 LIMIT 1`,
+			plat, StatusActive, nowUnix,
+		).Scan(&hit)
+	}
+	return err == nil && hit == 1
 }
 
 func (s *Store) ListProxyAccounts(proxyID int64) []*Account {
@@ -180,13 +269,13 @@ func (s *Store) ListProxyAccounts(proxyID int64) []*Account {
 	if err != nil {
 		return []*Account{}
 	}
-	defer rows.Close()
 	items := make([]*Account, 0)
 	for rows.Next() {
 		if a, err := scanAccount(rows); err == nil {
 			items = append(items, a)
 		}
 	}
+	_ = rows.Close()
 	s.hydrateAccounts(items)
 	return items
 }
@@ -229,31 +318,37 @@ func (s *Store) replaceAccountGroupsTx(tx *sql.Tx, accountID int64, groupIDs []i
 }
 
 func (s *Store) CreateAccount(in AccountInput) (*Account, error) {
+	plat := normalizePlatform(in.Platform)
 	access := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(in.AccessToken), "Bearer "))
-	if access == "" {
+	if plat == PlatformChatGPT && access == "" {
 		return nil, fmt.Errorf("%w: access_token is required", ErrInvalidInput)
 	}
-	plat := normalizePlatform(in.Platform)
 	groupIDs := dedupeIDs(in.GroupIDs)
 	if len(groupIDs) == 0 && in.GroupID > 0 {
 		groupIDs = []int64{in.GroupID}
 	}
 	if len(groupIDs) == 0 {
-		all := s.ListAllGroups()
-		if len(all) > 0 {
-			groupIDs = []int64{all[0].ID}
+		for _, g := range s.ListAllGroups() {
+			if g != nil && normalizePlatform(g.Platform) == plat {
+				groupIDs = []int64{g.ID}
+				break
+			}
 		}
 	}
 	for _, gid := range groupIDs {
-		if s.GetGroup(gid) == nil {
+		g := s.GetGroup(gid)
+		if g == nil {
 			return nil, fmt.Errorf("%w: group %d not found", ErrInvalidInput, gid)
+		}
+		if normalizePlatform(g.Platform) != plat {
+			return nil, fmt.Errorf("%w: group %q (%d) belongs to platform %s, cannot bind %s account", ErrInvalidInput, g.Name, gid, g.Platform, plat)
 		}
 	}
 	if in.ProxyID > 0 && s.GetProxy(in.ProxyID) == nil {
 		return nil, fmt.Errorf("%w: proxy %d not found", ErrInvalidInput, in.ProxyID)
 	}
 	expiresAt := in.ExpiresAt
-	if expiresAt <= 0 {
+	if expiresAt <= 0 && access != "" {
 		expiresAt = jwtExpiry(access)
 	}
 	name := strings.TrimSpace(in.Name)
@@ -362,10 +457,14 @@ func (s *Store) UpdateAccount(id int64, upd AccountUpdate) (*Account, error) {
 		groupIDs = []int64{*upd.GroupID}
 		groupChanged = true
 	}
-	if groupChanged {
+	if groupChanged || upd.Platform != nil {
 		for _, gid := range groupIDs {
-			if s.GetGroup(gid) == nil {
+			g := s.GetGroup(gid)
+			if g == nil {
 				return nil, fmt.Errorf("%w: group %d not found", ErrInvalidInput, gid)
+			}
+			if normalizePlatform(g.Platform) != a.Platform {
+				return nil, fmt.Errorf("%w: group %q (%d) belongs to platform %s, cannot bind %s account", ErrInvalidInput, g.Name, gid, g.Platform, a.Platform)
 			}
 		}
 	}
@@ -464,6 +563,10 @@ func (s *Store) UpdateAccount(id int64, upd AccountUpdate) (*Account, error) {
 		if err := s.replaceAccountGroupsTx(tx, id, groupIDs, a.Priority); err != nil {
 			return nil, err
 		}
+	} else if upd.Priority != nil {
+		if _, err := tx.Exec(`UPDATE account_groups SET priority = ? WHERE account_id = ?`, a.Priority, id); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -537,10 +640,16 @@ func (s *Store) UpdateAccountTokens(id int64, accessToken, refreshToken, idToken
 	if expiresAt > 0 {
 		a.ExpiresAt = expiresAt
 	}
+	nextStatus := a.Status
+	nextErrMsg := a.ErrorMessage
+	if nextStatus != StatusInactive && nextStatus != StatusDisabled {
+		nextStatus = StatusActive
+		nextErrMsg = ""
+	}
 	now := time.Now().Unix()
 	if _, err := s.db.Exec(
-		`UPDATE accounts SET credentials=?, access_token=?, refresh_token=?, id_token=?, expires_at=?, status=?, error_message='', updated_at=? WHERE id=?`,
-		accountCredsJSON(a), a.AccessToken, a.RefreshToken, a.IDToken, a.ExpiresAt, StatusActive, now, id,
+		`UPDATE accounts SET credentials=?, access_token=?, refresh_token=?, id_token=?, expires_at=?, status=?, error_message=?, updated_at=? WHERE id=?`,
+		accountCredsJSON(a), a.AccessToken, a.RefreshToken, a.IDToken, a.ExpiresAt, nextStatus, nextErrMsg, now, id,
 	); err != nil {
 		return err
 	}
@@ -562,10 +671,16 @@ func (s *Store) UpdateAccountSessionTokens(id int64, accessToken, sessionToken s
 	if expiresAt > 0 {
 		a.ExpiresAt = expiresAt
 	}
+	nextStatus := a.Status
+	nextErrMsg := a.ErrorMessage
+	if nextStatus != StatusInactive && nextStatus != StatusDisabled {
+		nextStatus = StatusActive
+		nextErrMsg = ""
+	}
 	now := time.Now().Unix()
 	if _, err := s.db.Exec(
-		`UPDATE accounts SET credentials=?, access_token=?, expires_at=?, status=?, error_message='', updated_at=? WHERE id=?`,
-		accountCredsJSON(a), a.AccessToken, a.ExpiresAt, StatusActive, now, id,
+		`UPDATE accounts SET credentials=?, access_token=?, expires_at=?, status=?, error_message=?, updated_at=? WHERE id=?`,
+		accountCredsJSON(a), a.AccessToken, a.ExpiresAt, nextStatus, nextErrMsg, now, id,
 	); err != nil {
 		return err
 	}
@@ -579,16 +694,50 @@ func (s *Store) FindChatGPTAccountByIdentity(accountID, email string) *Account {
 	if accountID == "" && email == "" {
 		return nil
 	}
-	for _, a := range s.ListAccounts() {
-		if a.Platform != PlatformChatGPT {
-			continue
+	if accountID != "" {
+		var id int64
+		err := s.db.QueryRow(
+			`SELECT id FROM accounts
+			 WHERE platform = ?
+			   AND (lower(trim(COALESCE(json_extract(credentials, '$.account_id'), ''))) = lower(?)
+			        OR lower(trim(account_id)) = lower(?))
+			 ORDER BY id ASC LIMIT 1`,
+			PlatformChatGPT, accountID, accountID,
+		).Scan(&id)
+		if err == nil && id > 0 {
+			return s.GetAccount(id)
 		}
-		if accountID != "" && strings.EqualFold(strings.TrimSpace(a.AccountID), accountID) {
-			return a
+		if email != "" {
+			// Only fall back to email when the existing account record has NO account_id yet (legacy record),
+			// preventing Personal and Team workspace accounts under the same email from overwriting each other.
+			err = s.db.QueryRow(
+				`SELECT id FROM accounts
+				 WHERE platform = ?
+				   AND trim(COALESCE(json_extract(credentials, '$.account_id'), '')) = ''
+				   AND trim(account_id) = ''
+				   AND (lower(trim(COALESCE(json_extract(credentials, '$.email'), ''))) = ?
+				        OR lower(trim(email)) = ?)
+				 ORDER BY id ASC LIMIT 1`,
+				PlatformChatGPT, email, email,
+			).Scan(&id)
+			if err == nil && id > 0 {
+				return s.GetAccount(id)
+			}
 		}
-		if email != "" && strings.EqualFold(strings.TrimSpace(a.Email), email) {
-			return a
-		}
+		return nil
+	}
+
+	var id int64
+	err := s.db.QueryRow(
+		`SELECT id FROM accounts
+		 WHERE platform = ?
+		   AND (lower(trim(COALESCE(json_extract(credentials, '$.email'), ''))) = ?
+		        OR lower(trim(email)) = ?)
+		 ORDER BY id ASC LIMIT 1`,
+		PlatformChatGPT, email, email,
+	).Scan(&id)
+	if err == nil && id > 0 {
+		return s.GetAccount(id)
 	}
 	return nil
 }

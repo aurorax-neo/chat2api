@@ -1,8 +1,8 @@
 <template>
   <AuthLayout>
-    <div class="mb-6">
-      <h2 class="text-xl font-bold text-gray-900 dark:text-white">欢迎回来</h2>
-      <p class="mt-1 text-sm text-gray-500 dark:text-dark-400">使用邮箱和密码登录控制台</p>
+    <div class="mb-5">
+      <h2 class="text-lg font-semibold text-foreground">登录控制台</h2>
+      <p class="mt-0.5 text-xs text-muted-foreground">输入注册邮箱与密码继续</p>
     </div>
 
     <form class="space-y-4" @submit.prevent="handleSubmit">
@@ -10,22 +10,24 @@
         <label class="input-label" for="login-email">邮箱地址</label>
         <input
           id="login-email"
+          ref="emailInputRef"
           v-model.trim="email"
           type="email"
           required
           autocomplete="email"
           placeholder="you@example.com"
-          class="input"
+          class="input h-11 sm:h-10"
         />
       </div>
 
       <div>
         <div class="mb-1.5 flex items-center justify-between">
-          <label class="text-xs font-medium text-gray-700 dark:text-dark-300" for="login-password">密码</label>
+          <label class="text-xs font-medium text-muted-foreground" for="login-password">密码</label>
           <RouterLink
             v-if="appStore.publicSettings.password_reset_enabled"
             to="/forgot-password"
-            class="text-xs font-medium text-primary-600 hover:text-primary-500 dark:text-primary-400"
+            draggable="false"
+            class="text-xs font-medium text-primary hover:underline"
           >
             忘记密码？
           </RouterLink>
@@ -38,11 +40,12 @@
             required
             autocomplete="current-password"
             placeholder="请输入密码"
-            class="input pr-10"
+            class="input h-11 pr-10 sm:h-10"
           />
           <button
             type="button"
-            class="absolute inset-y-0 right-2.5 flex items-center text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+            class="absolute inset-y-0 right-2.5 flex items-center text-muted-foreground hover:text-foreground"
+            :aria-label="showPassword ? '隐藏密码' : '显示密码'"
             @click="showPassword = !showPassword"
           >
             <Icon :name="showPassword ? 'eyeOff' : 'eye'" size="sm" />
@@ -58,11 +61,14 @@
         @expire="() => (turnstileToken = '')"
       />
 
-      <p v-if="errorMsg" class="rounded-xl bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-600 dark:bg-rose-500/15 dark:text-rose-300">
+      <p
+        v-if="errorMsg"
+        class="rounded-control border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+      >
         {{ errorMsg }}
       </p>
 
-      <button type="submit" class="btn-primary w-full py-2.5" :disabled="submitting">
+      <button type="submit" class="btn-primary h-11 w-full sm:h-10" :disabled="submitting">
         {{ submitting ? '登录中...' : '登录' }}
       </button>
     </form>
@@ -70,11 +76,11 @@
     <template #footer>
       <div v-if="appStore.publicSettings.registration_enabled">
         还没有账户？
-        <RouterLink to="/register" class="font-semibold text-primary-600 hover:text-primary-500 dark:text-primary-400">
+        <RouterLink to="/register" draggable="false" class="font-medium text-primary hover:underline">
           立即注册
         </RouterLink>
       </div>
-      <div v-else class="text-xs text-gray-400 dark:text-dark-500">
+      <div v-else class="text-xs text-muted-foreground">
         当前为内部邀请模式，如需账号请联系管理员开通
       </div>
     </template>
@@ -84,9 +90,9 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import AuthLayout from '@/components/layout/AuthLayout.vue'
-import Icon from '@/components/icons/Icon.vue'
 import TurnstileWidget from '@/components/common/TurnstileWidget.vue'
+import Icon from '@/components/icons/Icon.vue'
+import AuthLayout from '@/components/layout/AuthLayout.vue'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
@@ -97,6 +103,7 @@ const appStore = useAppStore()
 const authStore = useAuthStore()
 const toast = useToastStore()
 
+const emailInputRef = ref<HTMLInputElement | null>(null)
 const email = ref('')
 const password = ref('')
 const showPassword = ref(false)
@@ -107,6 +114,9 @@ const errorMsg = ref('')
 
 onMounted(() => {
   void appStore.fetchPublicSettings()
+  if (typeof window !== 'undefined' && window.matchMedia('(pointer: fine)').matches) {
+    emailInputRef.value?.focus({ preventScroll: true })
+  }
 })
 
 async function handleSubmit() {
@@ -120,7 +130,7 @@ async function handleSubmit() {
     const user = await authStore.login(email.value, password.value, turnstileToken.value || undefined)
     toast.success(`欢迎回来，${user.username || user.email}`)
     const rawRedirect = typeof route.query.redirect === 'string' ? route.query.redirect : ''
-    const isSafeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
+    const isSafeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') && !rawRedirect.includes('\\')
     const redirect = isSafeRedirect
       ? rawRedirect
       : user.role === 'admin'

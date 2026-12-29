@@ -67,13 +67,33 @@ func TestBuildChatRequestWireShape2026_12(t *testing.T) {
 }
 
 func TestBuildChatRequestReasoningSystemHint(t *testing.T) {
+	// auto + reasoning：保持 auto + system_hints:["reason"]（与浏览器一致）。
 	req := BuildChatRequest(&ApiReq{
 		Model:           "auto",
 		ReasoningEffort: "xhigh",
 		Messages:        []ApiMessage{{Role: "user", Content: "hi"}},
 	})
 	if req.Model != "auto" || len(req.SystemHints) != 1 || req.SystemHints[0] != "reason" {
-		t.Fatalf("reasoning hint mapping wrong: model=%q hints=%v", req.Model, req.SystemHints)
+		t.Fatalf("auto reasoning mapping wrong: model=%q hints=%v", req.Model, req.SystemHints)
+	}
+	// 显式模型绝不再被改写成 auto（降智根因）。
+	reqThinking := BuildChatRequest(&ApiReq{
+		Model:           "gpt-6-t-mini",
+		ReasoningEffort: "high",
+		Messages:        []ApiMessage{{Role: "user", Content: "hi"}},
+	})
+	if reqThinking.Model != "gpt-6-t-mini" || len(reqThinking.SystemHints) != 0 {
+		t.Fatalf("explicit thinking model changed: model=%q hints=%v", reqThinking.Model, reqThinking.SystemHints)
+	}
+	// 显式 instant 模型（gpt-6）+ reasoning：不再附加 reason hint（否则上游按 auto+reason 路由并降级），
+	// 模型本身原样透传。
+	reqInstant := BuildChatRequest(&ApiReq{
+		Model:           "gpt-6",
+		ReasoningEffort: "high",
+		Messages:        []ApiMessage{{Role: "user", Content: "hi"}},
+	})
+	if reqInstant.Model != "gpt-6" || len(reqInstant.SystemHints) != 0 {
+		t.Fatalf("explicit instant model reasoning wrong: model=%q hints=%v", reqInstant.Model, reqInstant.SystemHints)
 	}
 	req2 := BuildChatRequest(&ApiReq{
 		Model:    "auto",

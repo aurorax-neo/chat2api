@@ -190,11 +190,16 @@ func ensureAuthTokens(path string, cfg *app) error {
 	return saveAuthTokens(path, cfg.Auth.AccessTokens)
 }
 
-var poolSyncHook func()
+var (
+	poolSyncHookMu sync.RWMutex
+	poolSyncHook   func()
+)
 
 // SetPoolSyncHook 注册账号池重建后的同步回调（管理存储账号优先于 YAML 账号）。
 func SetPoolSyncHook(fn func()) {
+	poolSyncHookMu.Lock()
 	poolSyncHook = fn
+	poolSyncHookMu.Unlock()
 }
 
 // RebuildTokenPoolFromConfig 直接按 YAML 配置重建账号池（不触发同步回调，避免递归）。
@@ -237,7 +242,10 @@ func normalizeConfigInternal(cfg *app, triggerHook bool) {
 		})
 	}
 	if triggerHook {
-		if hook := poolSyncHook; hook != nil {
+		poolSyncHookMu.RLock()
+		hook := poolSyncHook
+		poolSyncHookMu.RUnlock()
+		if hook != nil {
 			hook()
 		}
 	}
@@ -497,6 +505,17 @@ func applyEnvOverrides(cfg *app) {
 	}
 	if value := strings.TrimSpace(os.Getenv("LOG_LEVEL")); value != "" {
 		cfg.LogLevel = value
+	}
+	if value := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS")); value != "" {
+		cfg.CORSAllowedOrigins = splitEnvList(value)
+	}
+	if raw, ok := os.LookupEnv("ALLOW_DIRECT_JWT"); ok {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "1", "true", "yes", "on":
+			cfg.Auth.AllowDirectJWT = true
+		default:
+			cfg.Auth.AllowDirectJWT = false
+		}
 	}
 }
 

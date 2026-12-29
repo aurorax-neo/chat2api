@@ -2,10 +2,26 @@ package store
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
+
+var moderationRegexCache sync.Map
+
+func cachedModerationRegexp(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := moderationRegexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	moderationRegexCache.Store(pattern, re)
+	return re, nil
+}
 
 // ─── 用量日志与仪表盘聚合 ─────────────────────────────────────────────────────
 
@@ -77,23 +93,41 @@ type GroupStat struct {
 }
 
 type AdminDashboardStats struct {
-	TotalUsers           int64   `json:"total_users"`
-	ActiveUsers          int64   `json:"active_users"`
-	TotalGroups          int64   `json:"total_groups"`
-	TotalAccounts        int64   `json:"total_accounts"`
-	ActiveAccounts       int64   `json:"active_accounts"`
-	ErrorAccounts        int64   `json:"error_accounts"`
-	RateLimitedAccounts  int64   `json:"rate_limited_accounts"`
-	TotalProxies         int64   `json:"total_proxies"`
-	ActiveProxies        int64   `json:"active_proxies"`
-	TotalAPIKeys         int64   `json:"total_api_keys"`
-	ActiveSubscriptions  int64   `json:"active_subscriptions"`
-	TotalRequests        int64   `json:"total_requests"`
-	TotalTokens          int64   `json:"total_tokens"`
-	TotalCostUSD         float64 `json:"total_cost_usd"`
-	TodayRequests        int64   `json:"today_requests"`
-	TodayTokens          int64   `json:"today_tokens"`
-	TodayCostUSD         float64 `json:"today_cost_usd"`
+	TotalUsers          int64   `json:"total_users"`
+	ActiveUsers         int64   `json:"active_users"`
+	TotalGroups         int64   `json:"total_groups"`
+	TotalAccounts       int64   `json:"total_accounts"`
+	ActiveAccounts      int64   `json:"active_accounts"`
+	HealthyAccounts     int64   `json:"healthy_accounts"`
+	ErrorAccounts       int64   `json:"error_accounts"`
+	RateLimitedAccounts int64   `json:"rate_limited_accounts"`
+	InactiveAccounts    int64   `json:"inactive_accounts"`
+	TotalProxies        int64   `json:"total_proxies"`
+	ActiveProxies       int64   `json:"active_proxies"`
+	TotalAPIKeys        int64   `json:"total_api_keys"`
+	ActiveSubscriptions int64   `json:"active_subscriptions"`
+	TotalRequests       int64   `json:"total_requests"`
+	TotalTokens         int64   `json:"total_tokens"`
+	TotalCostUSD        float64 `json:"total_cost_usd"`
+	TodayRequests       int64   `json:"today_requests"`
+	TodayTokens         int64   `json:"today_tokens"`
+	TodayCostUSD        float64 `json:"today_cost_usd"`
+}
+
+type DashboardHealthBucket struct {
+	BucketUnix int64 `json:"bucket_unix"`
+	Success    int64 `json:"success"`
+	Errors4xx  int64 `json:"errors_4xx"`
+	Errors5xx  int64 `json:"errors_5xx"`
+}
+
+type DashboardHealthSummary struct {
+	Hours        int                     `json:"hours"`
+	TotalSuccess int64                   `json:"total_success"`
+	Total4xx     int64                   `json:"total_4xx"`
+	Total5xx     int64                   `json:"total_5xx"`
+	SuccessRate  float64                 `json:"success_rate"`
+	Buckets      []DashboardHealthBucket `json:"buckets"`
 }
 
 func (s *Store) ListUsageLogsPage(f UsageFilter) PageResult[*UsageLog] {
@@ -169,7 +203,9 @@ func (s *Store) UsageSummary(userID int64, days int) UsageSummaryStats {
 		args = append(args, userID)
 	}
 	if days > 0 {
-		since := now.AddDate(0, 0, -days).Unix()
+		loc := now.Location()
+		startDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -(days - 1))
+		since := startDay.Unix()
 		if cond == "" {
 			cond = ` WHERE created_at >= ?`
 		} else {
@@ -197,8 +233,15 @@ func (s *Store) DashboardStats(userID int64) AdminDashboardStats {
 	nowUnix := time.Now().Unix()
 	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END),0) FROM users`).Scan(&st.TotalUsers, &st.ActiveUsers)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM groups`).Scan(&st.TotalGroups)
-	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='active' AND schedulable=1 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN rate_limited_until > ? THEN 1 ELSE 0 END),0) FROM accounts`, nowUnix).Scan(
-		&st.TotalAccounts, &st.ActiveAccounts, &st.ErrorAccounts, &st.RateLimitedAccounts,
+	_ = s.db.QueryRow(`SELECT
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN status='active' AND schedulable=1 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN status='active' AND schedulable=1 AND rate_limited_until <= ? THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN status='active' AND schedulable=1 AND rate_limited_until > ? THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN status!='error' AND (status!='active' OR schedulable=0) THEN 1 ELSE 0 END),0)
+	FROM accounts`, nowUnix, nowUnix).Scan(
+		&st.TotalAccounts, &st.ActiveAccounts, &st.HealthyAccounts, &st.ErrorAccounts, &st.RateLimitedAccounts, &st.InactiveAccounts,
 	)
 	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END),0) FROM proxies`).Scan(&st.TotalProxies, &st.ActiveProxies)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM api_keys`).Scan(&st.TotalAPIKeys)
@@ -211,6 +254,62 @@ func (s *Store) DashboardStats(userID int64) AdminDashboardStats {
 	st.TodayTokens = usage.TodayTokens
 	st.TodayCostUSD = usage.TodayCostUSD
 	return st
+}
+
+func (s *Store) DashboardHealth(hours int) DashboardHealthSummary {
+	if hours <= 0 {
+		hours = 24
+	}
+	if hours > 168 {
+		hours = 168
+	}
+	endHour := (time.Now().Unix() / 3600) * 3600
+	startHour := endHour - int64(hours-1)*3600
+	byBucket := make(map[int64]DashboardHealthBucket, hours)
+
+	rows, err := s.db.Query(
+		`SELECT (created_at / 3600) * 3600 AS b,
+		        COALESCE(SUM(CASE WHEN status_code < 400 THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 500 THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END), 0)
+		 FROM usage_logs
+		 WHERE created_at >= ?
+		 GROUP BY b
+		 ORDER BY b ASC`,
+		startHour,
+	)
+	if err == nil {
+		for rows.Next() {
+			var bk DashboardHealthBucket
+			if rows.Scan(&bk.BucketUnix, &bk.Success, &bk.Errors4xx, &bk.Errors5xx) == nil {
+				byBucket[bk.BucketUnix] = bk
+			}
+		}
+		_ = rows.Close()
+	}
+
+	out := DashboardHealthSummary{
+		Hours:   hours,
+		Buckets: make([]DashboardHealthBucket, 0, hours),
+	}
+	for i := 0; i < hours; i++ {
+		ts := startHour + int64(i)*3600
+		if bk, ok := byBucket[ts]; ok {
+			out.Buckets = append(out.Buckets, bk)
+			out.TotalSuccess += bk.Success
+			out.Total4xx += bk.Errors4xx
+			out.Total5xx += bk.Errors5xx
+		} else {
+			out.Buckets = append(out.Buckets, DashboardHealthBucket{BucketUnix: ts})
+		}
+	}
+	total := out.TotalSuccess + out.Total4xx + out.Total5xx
+	if total > 0 {
+		out.SuccessRate = math.Round(float64(out.TotalSuccess)*10000/float64(total)) / 100
+	} else {
+		out.SuccessRate = 100
+	}
+	return out
 }
 
 func (s *Store) DashboardTrend(userID int64, days int) []TrendPoint {
@@ -470,6 +569,38 @@ type ModerationRuleInput struct {
 	Enabled *bool  `json:"enabled"`
 }
 
+type ModerationRuleUpdate struct {
+	Name    *string `json:"name"`
+	Pattern *string `json:"pattern"`
+	IsRegex *bool   `json:"is_regex"`
+	Action  *string `json:"action"`
+	Enabled *bool   `json:"enabled"`
+}
+
+func (s *Store) invalidateModerationCache() {
+	s.modRulesMu.Lock()
+	s.modRulesCache = nil
+	s.modRulesValid = false
+	s.modRulesMu.Unlock()
+}
+
+func (s *Store) cachedModerationRules() []*ModerationRule {
+	s.modRulesMu.RLock()
+	if s.modRulesValid {
+		cp := s.modRulesCache
+		s.modRulesMu.RUnlock()
+		return cp
+	}
+	s.modRulesMu.RUnlock()
+
+	rules := s.ListModerationRules()
+	s.modRulesMu.Lock()
+	s.modRulesCache = rules
+	s.modRulesValid = true
+	s.modRulesMu.Unlock()
+	return rules
+}
+
 type ModerationDecision struct {
 	Blocked bool   `json:"blocked"`
 	Action  string `json:"action,omitempty"`
@@ -561,29 +692,53 @@ func (s *Store) CreateModerationRule(in ModerationRuleInput) (*ModerationRule, e
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
+	s.invalidateModerationCache()
 	return s.GetModerationRule(id), nil
 }
 
 func (s *Store) UpdateModerationRule(id int64, in ModerationRuleInput) (*ModerationRule, error) {
+	p := in.IsRegex
+	upd := ModerationRuleUpdate{
+		IsRegex: &p,
+		Enabled: in.Enabled,
+	}
+	if strings.TrimSpace(in.Name) != "" {
+		n := in.Name
+		upd.Name = &n
+	}
+	if in.Pattern != "" {
+		pat := in.Pattern
+		upd.Pattern = &pat
+	}
+	if strings.TrimSpace(in.Action) != "" {
+		act := in.Action
+		upd.Action = &act
+	}
+	return s.UpdateModerationRulePatch(id, upd)
+}
+
+func (s *Store) UpdateModerationRulePatch(id int64, upd ModerationRuleUpdate) (*ModerationRule, error) {
 	r := s.GetModerationRule(id)
 	if r == nil {
 		return nil, fmt.Errorf("%w: moderation rule %d", ErrNotFound, id)
 	}
-	if in.Pattern != "" {
-		if err := validateModerationPattern(in.Pattern, in.IsRegex); err != nil {
-			return nil, err
-		}
-		r.Pattern = in.Pattern
-		r.IsRegex = in.IsRegex
+	if upd.Pattern != nil && strings.TrimSpace(*upd.Pattern) != "" {
+		r.Pattern = *upd.Pattern
 	}
-	if v := strings.TrimSpace(in.Name); v != "" {
-		r.Name = v
+	if upd.IsRegex != nil {
+		r.IsRegex = *upd.IsRegex
 	}
-	if v := strings.TrimSpace(in.Action); v != "" {
-		r.Action = normalizeModerationAction(v)
+	if err := validateModerationPattern(r.Pattern, r.IsRegex); err != nil {
+		return nil, err
 	}
-	if in.Enabled != nil {
-		r.Enabled = *in.Enabled
+	if upd.Name != nil && strings.TrimSpace(*upd.Name) != "" {
+		r.Name = strings.TrimSpace(*upd.Name)
+	}
+	if upd.Action != nil && strings.TrimSpace(*upd.Action) != "" {
+		r.Action = normalizeModerationAction(*upd.Action)
+	}
+	if upd.Enabled != nil {
+		r.Enabled = *upd.Enabled
 	}
 	isRegex, enabled := 0, 0
 	if r.IsRegex {
@@ -598,6 +753,7 @@ func (s *Store) UpdateModerationRule(id int64, in ModerationRuleInput) (*Moderat
 	); err != nil {
 		return nil, err
 	}
+	s.invalidateModerationCache()
 	return s.GetModerationRule(id), nil
 }
 
@@ -610,11 +766,12 @@ func (s *Store) DeleteModerationRule(id int64) error {
 	if n == 0 {
 		return fmt.Errorf("%w: moderation rule %d", ErrNotFound, id)
 	}
+	s.invalidateModerationCache()
 	return nil
 }
 
 func (s *Store) ModerateRequest(text string) ModerationDecision {
-	rules := s.ListModerationRules()
+	rules := s.cachedModerationRules()
 	out := text
 	masked := false
 	for _, r := range rules {
@@ -655,7 +812,7 @@ func applyModerationRule(rule ModerationRule, text string) (string, bool) {
 		}
 		return text, true
 	}
-	re, err := regexp.Compile(rule.Pattern)
+	re, err := cachedModerationRegexp(rule.Pattern)
 	if err != nil {
 		return text, false
 	}

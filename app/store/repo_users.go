@@ -1,9 +1,11 @@
 package store
 
 import (
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -131,8 +133,8 @@ func (s *Store) CreateUser(in UserInput) (*User, error) {
 	if email == "" || !strings.Contains(email, "@") {
 		return nil, fmt.Errorf("%w: valid email is required", ErrInvalidInput)
 	}
-	if len(in.Password) < 6 {
-		return nil, fmt.Errorf("%w: password must be at least 6 characters", ErrInvalidInput)
+	if len(in.Password) < 6 || len(in.Password) > 72 {
+		return nil, fmt.Errorf("%w: password must be between 6 and 72 bytes", ErrInvalidInput)
 	}
 	if s.FindUserByEmail(email) != nil {
 		return nil, fmt.Errorf("%w: email already exists", ErrConflict)
@@ -195,8 +197,8 @@ func (s *Store) UpdateUser(id int64, upd UserUpdate) (*User, error) {
 		u.Username = strings.TrimSpace(*upd.Username)
 	}
 	if upd.Password != nil && *upd.Password != "" {
-		if len(*upd.Password) < 6 {
-			return nil, fmt.Errorf("%w: password must be at least 6 characters", ErrInvalidInput)
+		if len(*upd.Password) < 6 || len(*upd.Password) > 72 {
+			return nil, fmt.Errorf("%w: password must be between 6 and 72 bytes", ErrInvalidInput)
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(*upd.Password), bcrypt.DefaultCost)
 		if err != nil {
@@ -225,14 +227,10 @@ func (s *Store) UpdateUser(id int64, upd UserUpdate) (*User, error) {
 		}
 		u.Status = st
 	}
-	if origRole == RoleAdmin && origStatus == StatusActive && (u.Role != RoleAdmin || u.Status != StatusActive) {
-		var activeAdmins int64
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ? AND status = ?`, RoleAdmin, StatusActive).Scan(&activeAdmins)
-		if activeAdmins <= 1 {
-			return nil, fmt.Errorf("%w: cannot disable or demote the last active admin user", ErrConflict)
-		}
-	}
 	if upd.Balance != nil {
+		if !IsFiniteFloat(*upd.Balance) || *upd.Balance < 0 {
+			return nil, fmt.Errorf("%w: balance must be a finite number >= 0", ErrInvalidInput)
+		}
 		u.Balance = *upd.Balance
 	}
 	if upd.Concurrency != nil && *upd.Concurrency >= 0 {
@@ -245,37 +243,59 @@ func (s *Store) UpdateUser(id int64, upd UserUpdate) (*User, error) {
 		u.Notes = strings.TrimSpace(*upd.Notes)
 	}
 	now := time.Now().Unix()
-	if _, err := s.db.Exec(
-		`UPDATE users SET email=?, username=?, password_hash=?, role=?, status=?, balance=?, concurrency=?, allowed_groups=?, token_version=?, notes=?, updated_at=? WHERE id=?`,
-		u.Email, u.Username, u.PasswordHash, u.Role, u.Status, u.Balance, u.Concurrency, mustJSON(u.AllowedGroups), u.TokenVersion, u.Notes, now, id,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if origRole == RoleAdmin && origStatus == StatusActive && (u.Role != RoleAdmin || u.Status != StatusActive) {
+		var activeAdmins int64
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ? AND status = ?`, RoleAdmin, StatusActive).Scan(&activeAdmins)
+		if activeAdmins <= 1 {
+			return nil, fmt.Errorf("%w: cannot disable or demote the last active admin user", ErrConflict)
+		}
+	}
+	updateBalance := 0
+	if upd.Balance != nil {
+		updateBalance = 1
+	}
+	if _, err := tx.Exec(
+		`UPDATE users SET email=?, username=?, password_hash=?, role=?, status=?, balance = CASE WHEN ? = 1 THEN ? ELSE balance END, concurrency=?, allowed_groups=?, token_version=?, notes=?, updated_at=? WHERE id=?`,
+		u.Email, u.Username, u.PasswordHash, u.Role, u.Status, updateBalance, u.Balance, u.Concurrency, mustJSON(u.AllowedGroups), u.TokenVersion, u.Notes, now, id,
 	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	if revokeTokens {
 		s.RevokeUserRefreshTokens(id)
+	}
+	if upd.Password != nil && strings.TrimSpace(*upd.Password) != "" && (origRole == RoleAdmin || u.Role == RoleAdmin) {
+		s.removeBootstrapCredentialsFile()
 	}
 	return s.GetUser(id), nil
 }
 
 // AdjustUserBalance 调整用户余额：mode="add" | "subtract" | "set"。
 func (s *Store) AdjustUserBalance(id int64, amount float64, mode string) (*User, error) {
-	u := s.GetUser(id)
-	if u == nil {
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount < 0 {
+		return nil, fmt.Errorf("%w: amount must be a finite non-negative number", ErrInvalidInput)
+	}
+	if s.GetUser(id) == nil {
 		return nil, fmt.Errorf("%w: user %d", ErrNotFound, id)
 	}
-	next := u.Balance
+	now := time.Now().Unix()
+	var err error
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "set":
-		next = amount
+		_, err = s.db.Exec(`UPDATE users SET balance = ?, updated_at = ? WHERE id = ?`, amount, now, id)
 	case "subtract", "deduct":
-		next -= amount
+		_, err = s.db.Exec(`UPDATE users SET balance = MAX(0, balance - ?), updated_at = ? WHERE id = ?`, amount, now, id)
 	default:
-		next += amount
+		_, err = s.db.Exec(`UPDATE users SET balance = balance + ?, updated_at = ? WHERE id = ?`, amount, now, id)
 	}
-	if next < 0 {
-		next = 0
-	}
-	if _, err := s.db.Exec(`UPDATE users SET balance = ?, updated_at = ? WHERE id = ?`, next, time.Now().Unix(), id); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return s.GetUser(id), nil
@@ -309,22 +329,22 @@ func (s *Store) BatchDisableUsers(ids []int64) (int64, error) {
 }
 
 func (s *Store) DeleteUser(id int64) error {
-	u := s.GetUser(id)
-	if u == nil {
-		return fmt.Errorf("%w: user %d", ErrNotFound, id)
-	}
-	if u.Role == RoleAdmin {
-		var admins int64
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ?`, RoleAdmin).Scan(&admins)
-		if admins <= 1 {
-			return fmt.Errorf("%w: cannot delete the last admin user", ErrConflict)
-		}
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var role, status string
+	if err := tx.QueryRow(`SELECT role, status FROM users WHERE id = ?`, id).Scan(&role, &status); err != nil {
+		return fmt.Errorf("%w: user %d", ErrNotFound, id)
+	}
+	if role == RoleAdmin {
+		var activeAdmins int64
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ? AND status = ?`, RoleAdmin, StatusActive).Scan(&activeAdmins)
+		if (status == StatusActive && activeAdmins <= 1) || activeAdmins == 0 {
+			return fmt.Errorf("%w: cannot delete the last active admin user", ErrConflict)
+		}
+	}
 	_, _ = tx.Exec(`DELETE FROM refresh_tokens WHERE user_id = ?`, id)
 	_, _ = tx.Exec(`DELETE FROM api_keys WHERE user_id = ?`, id)
 	_, _ = tx.Exec(`DELETE FROM subscriptions WHERE user_id = ?`, id)
@@ -349,8 +369,8 @@ func (s *Store) AuthenticateEmail(email, password string) (*User, error) {
 }
 
 func (s *Store) ChangeOwnPassword(userID int64, oldPassword, newPassword string) error {
-	if len(newPassword) < 6 {
-		return fmt.Errorf("%w: password must be at least 6 characters", ErrInvalidInput)
+	if len(newPassword) < 6 || len(newPassword) > 72 {
+		return fmt.Errorf("%w: password must be between 6 and 72 bytes", ErrInvalidInput)
 	}
 	u := s.GetUser(userID)
 	if u == nil {
@@ -367,12 +387,15 @@ func (s *Store) ChangeOwnPassword(userID int64, oldPassword, newPassword string)
 		return err
 	}
 	s.RevokeUserRefreshTokens(userID)
+	if u.Role == RoleAdmin {
+		s.removeBootstrapCredentialsFile()
+	}
 	return nil
 }
 
 func (s *Store) ResetPasswordByEmail(email, newPassword string) error {
-	if len(newPassword) < 6 {
-		return fmt.Errorf("%w: password must be at least 6 characters", ErrInvalidInput)
+	if len(newPassword) < 6 || len(newPassword) > 72 {
+		return fmt.Errorf("%w: password must be between 6 and 72 bytes", ErrInvalidInput)
 	}
 	u := s.FindUserByEmail(email)
 	if u == nil {
@@ -386,6 +409,9 @@ func (s *Store) ResetPasswordByEmail(email, newPassword string) error {
 		return err
 	}
 	s.RevokeUserRefreshTokens(u.ID)
+	if u.Role == RoleAdmin {
+		s.removeBootstrapCredentialsFile()
+	}
 	return nil
 }
 
@@ -447,6 +473,47 @@ func (s *Store) RevokeUserRefreshTokens(userID int64) {
 	_, _ = s.db.Exec(`UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at = 0`, time.Now().Unix(), userID)
 }
 
+func (s *Store) TryAcquireVerifyCodeSlot(email, purpose, codeHash string, cooldown time.Duration, exp time.Time) (int, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	purpose = strings.TrimSpace(purpose)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	nowUnix := now.Unix()
+	var lastTS int64
+	if err := s.db.QueryRow(
+		`SELECT created_at FROM verify_codes WHERE lower(email) = ? AND purpose = ? ORDER BY created_at DESC LIMIT 1`,
+		email, purpose,
+	).Scan(&lastTS); err == nil && lastTS > 0 {
+		elapsed := now.Sub(fromUnix(lastTS))
+		if elapsed < cooldown {
+			rem := int((cooldown - elapsed).Seconds()) + 1
+			if rem < 1 {
+				rem = 1
+			}
+			return rem, fmt.Errorf("please wait %d seconds before requesting another code", rem)
+		}
+	}
+	_, _ = s.db.Exec(`DELETE FROM verify_codes WHERE expires_at < ?`, nowUnix-3600)
+	if _, err := s.db.Exec(
+		`INSERT INTO verify_codes(email, purpose, code_hash, expires_at, used_at, created_at) VALUES(?, ?, ?, ?, 0, ?)`,
+		email, purpose, codeHash, exp.Unix(), nowUnix,
+	); err != nil {
+		return 0, err
+	}
+	return int(cooldown.Seconds()), nil
+}
+
+func (s *Store) DeleteVerifyCodeByHash(email, purpose, codeHash string) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	purpose = strings.TrimSpace(purpose)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.db.Exec(`DELETE FROM verify_codes WHERE lower(email) = ? AND purpose = ? AND code_hash = ? AND used_at = 0`, email, purpose, codeHash)
+}
+
 func (s *Store) SaveVerifyCode(email, purpose, codeHash string, exp time.Time) error {
 	email = strings.ToLower(strings.TrimSpace(email))
 	now := time.Now().Unix()
@@ -471,17 +538,36 @@ func (s *Store) LastVerifyCodeTime(email, purpose string) time.Time {
 }
 
 func (s *Store) ConsumeVerifyCode(email, purpose, codeHash string) bool {
+	const maxVerifyCodeFailures = 5
 	email = strings.ToLower(strings.TrimSpace(email))
+	purpose = strings.TrimSpace(purpose)
 	now := time.Now().Unix()
 	var id int64
+	var storedHash string
+	var fails int
 	err := s.db.QueryRow(
-		`SELECT id FROM verify_codes WHERE lower(email) = ? AND purpose = ? AND code_hash = ? AND used_at = 0 AND expires_at > ? ORDER BY id DESC LIMIT 1`,
-		email, strings.TrimSpace(purpose), codeHash, now,
-	).Scan(&id)
+		`SELECT id, code_hash, failed_attempts FROM verify_codes
+		 WHERE lower(email) = ? AND purpose = ? AND used_at = 0 AND expires_at > ?
+		 ORDER BY id DESC LIMIT 1`,
+		email, purpose, now,
+	).Scan(&id, &storedHash, &fails)
 	if err != nil {
 		return false
 	}
-	res, err := s.db.Exec(`UPDATE verify_codes SET used_at = ? WHERE id = ? AND used_at = 0`, now, id)
+	if fails >= maxVerifyCodeFailures {
+		_, _ = s.db.Exec(`UPDATE verify_codes SET used_at = ? WHERE id = ? AND used_at = 0`, now, id)
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(codeHash)) != 1 {
+		nextFails := fails + 1
+		if nextFails >= maxVerifyCodeFailures {
+			_, _ = s.db.Exec(`UPDATE verify_codes SET failed_attempts = ?, used_at = ? WHERE id = ? AND used_at = 0`, nextFails, now, id)
+		} else {
+			_, _ = s.db.Exec(`UPDATE verify_codes SET failed_attempts = ? WHERE id = ? AND used_at = 0`, nextFails, id)
+		}
+		return false
+	}
+	res, err := s.db.Exec(`UPDATE verify_codes SET used_at = ? WHERE id = ? AND used_at = 0 AND failed_attempts < ?`, now, id, maxVerifyCodeFailures)
 	if err != nil {
 		return false
 	}

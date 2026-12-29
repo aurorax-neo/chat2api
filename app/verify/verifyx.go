@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -35,20 +36,24 @@ type (
 	VerifyFuncMap map[string]VerifyFunc
 )
 
-var customMap = make(VerifyFuncMap)
+var (
+	customMu  sync.RWMutex
+	customMap = make(VerifyFuncMap)
+)
 
 func SetCustomVerifyFunc(name string, fn VerifyFunc) {
+	customMu.Lock()
 	customMap[name] = fn
+	customMu.Unlock()
 }
 
 func Verify(v any) error {
-
 	vt := reflect.TypeOf(v)
 	vv := reflect.ValueOf(v)
 
-	verify, ok := v.(IVerify)
-	if ok {
-		customMap = verify.CustomVerify()
+	var localCustom VerifyFuncMap
+	if verifyObj, ok := v.(IVerify); ok {
+		localCustom = verifyObj.CustomVerify()
 	}
 
 	for vt.Kind() == reflect.Ptr {
@@ -105,7 +110,16 @@ func Verify(v any) error {
 						return err
 					}
 				case CUSTOM:
-					fn, ok := customMap[match[1]]
+					var fn VerifyFunc
+					var ok bool
+					if localCustom != nil {
+						fn, ok = localCustom[match[1]]
+					}
+					if !ok {
+						customMu.RLock()
+						fn, ok = customMap[match[1]]
+						customMu.RUnlock()
+					}
 					if ok {
 						if err := fn(fmt.Sprintf("%v", value)); err != nil {
 							return fmt.Errorf("%v: %v", field.Name, err)

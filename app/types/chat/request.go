@@ -128,6 +128,15 @@ type Request struct {
 	SupportsBazaarBottom    bool                 `json:"supports_bazaar_bottom_staging"`
 	SupportsBazaarAdFollows bool                 `json:"supports_bazaar_ad_follow_ups"`
 
+	// FallbackMessages 仅内部逻辑使用（json:"-"）：本轮完整历史对应的 chat.Message 列表（亲和裁剪前）。
+	// 上游返回 413 message_length_exceeds_limit 时用它重建一个新的上游会话并压缩上下文，保持客户端会话不中断。
+	FallbackMessages []Message `json:"-"`
+
+	// 对齐 GPT2api v2.8.0 线上协议：声明客户端支持的 followup 能力与系统提示（含 reason），
+	// 以及本地函数名。缺 followup_capabilities 时上游可能不把思维链/摘要下发到客户端。
+	FollowupCapabilities map[string]interface{} `json:"followup_capabilities,omitempty"`
+	LocalFunctionNames   []string               `json:"local_function_names,omitempty"`
+
 	// 以下字段仅内部逻辑使用，不进入线路请求体（旧版线上字段已在 2026-12 build 移除）。
 	ThinkingEffort         string           `json:"-"`
 	HistoryAndTrainingOff  bool             `json:"-"`

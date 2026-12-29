@@ -10,8 +10,6 @@ import (
 	"context"
 	"net/http"
 	"sync"
-
-	"github.com/sirupsen/logrus"
 )
 
 var initOnce sync.Once
@@ -19,7 +17,6 @@ var initOnce sync.Once
 func Handler(w http.ResponseWriter, r *http.Request) {
 	initOnce.Do(func() {
 		ctx := logx.TagContext(context.Background(), "vercel")
-		logx.SetLevel(logrus.DebugLevel)
 		logx.SetFormatter(&logx.TextFormatter{})
 		conf.InitServerless(ctx)
 		if st, err := store.Init(ctx); err != nil {

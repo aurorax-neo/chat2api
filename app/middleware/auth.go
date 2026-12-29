@@ -5,6 +5,8 @@ import (
 	"chat2api/app/common"
 	"chat2api/app/conf"
 	"chat2api/app/store"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +16,168 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+var (
+	spendReserveMu  sync.Mutex
+	reservedUserUSD = map[int64]float64{}
+	reservedKeyUSD  = map[int64]float64{}
+	reservedKeyToks = map[int64]int64{}
+	reservedSubUSD  = map[int64]float64{}
+)
+
+func currentReservedKeyUSD(keyID int64) float64 {
+	if keyID <= 0 {
+		return 0
+	}
+	spendReserveMu.Lock()
+	v := reservedKeyUSD[keyID]
+	spendReserveMu.Unlock()
+	return v
+}
+
+func reserveInFlightSpend(path, method string, cfg store.SystemSettings, user *store.User, key *store.APIKey, group *store.Group, sub *store.Subscription) (func(), int, string) {
+	return reserveInFlightSpendWithSize(path, method, 0, cfg, user, key, group, sub)
+}
+
+func reserveInFlightSpendWithSize(path, method string, contentLength int64, cfg store.SystemSettings, user *store.User, key *store.APIKey, group *store.Group, sub *store.Subscription) (func(), int, string) {
+	if method != http.MethodPost {
+		return func() {}, 0, ""
+	}
+	hasPricing := cfg.DefaultInputPricePer1M > 0 || cfg.DefaultOutputPricePer1M > 0 || cfg.ImagePriceUSD > 0
+	hasTokenCap := key != nil && key.QuotaTokens > 0
+	if !hasPricing && !hasTokenCap {
+		return func() {}, 0, ""
+	}
+	rate := 1.0
+	if group != nil && group.RateMultiplier > 0 {
+		rate = group.RateMultiplier
+	}
+	var holdUSD float64
+	var minRequiredUSD float64
+	var holdTokens int64 = 4096
+	if strings.HasPrefix(path, "/v1/images") {
+		holdUSD = cfg.ImagePriceUSD * rate
+		minRequiredUSD = holdUSD
+	} else {
+		estInTokens := 4096.0
+		if contentLength < 0 {
+			// Chunked 未知请求体积：按保守上界 65536 输入 Token 预占，防止分块流绕过并发限额
+			estInTokens = 65536.0
+		} else if contentLength > 12288 {
+			estInTokens = float64(contentLength) / 3.0
+			if estInTokens > 1_000_000.0 {
+				estInTokens = 1_000_000.0
+			}
+		}
+		if contentLength > 0 && cfg.DefaultInputPricePer1M > 0 {
+			minRequiredUSD = ((float64(contentLength) / 4.0) * cfg.DefaultInputPricePer1M / 1_000_000.0) * rate
+		}
+		holdTokens = int64(estInTokens)
+		holdUSD = ((estInTokens*cfg.DefaultInputPricePer1M + 2048.0*cfg.DefaultOutputPricePer1M) / 1_000_000.0) * rate
+	}
+	if hasPricing && holdUSD < 0.001 {
+		holdUSD = 0.001
+	}
+
+	spendReserveMu.Lock()
+	defer spendReserveMu.Unlock()
+
+	if hasPricing {
+		if group != nil && group.SubscriptionType == store.SubTypeSubscription {
+			if sub != nil {
+				resSub := reservedSubUSD[sub.ID]
+				if group.DailyLimitUSD != nil && *group.DailyLimitUSD > 0 {
+					rem := *group.DailyLimitUSD - sub.DailyUsageUSD - resSub
+					if rem <= 0 || (minRequiredUSD > 0 && rem < minRequiredUSD) {
+						return nil, http.StatusTooManyRequests, "subscription daily quota exceeded"
+					}
+				}
+				if group.WeeklyLimitUSD != nil && *group.WeeklyLimitUSD > 0 {
+					rem := *group.WeeklyLimitUSD - sub.WeeklyUsageUSD - resSub
+					if rem <= 0 || (minRequiredUSD > 0 && rem < minRequiredUSD) {
+						return nil, http.StatusTooManyRequests, "subscription weekly quota exceeded"
+					}
+				}
+				if group.MonthlyLimitUSD != nil && *group.MonthlyLimitUSD > 0 {
+					rem := *group.MonthlyLimitUSD - sub.MonthlyUsageUSD - resSub
+					if rem <= 0 || (minRequiredUSD > 0 && rem < minRequiredUSD) {
+						return nil, http.StatusTooManyRequests, "subscription monthly quota exceeded"
+					}
+				}
+			}
+		} else if user != nil && user.Role != store.RoleAdmin {
+			rem := user.Balance - reservedUserUSD[user.ID]
+			if rem <= 0 || (minRequiredUSD > 0 && rem < minRequiredUSD) {
+				return nil, http.StatusPaymentRequired, "insufficient account balance"
+			}
+		}
+		if key != nil && key.Quota > 0 {
+			rem := key.Quota - key.QuotaUsed - reservedKeyUSD[key.ID]
+			if rem <= 0 || (minRequiredUSD > 0 && rem < minRequiredUSD) {
+				return nil, http.StatusTooManyRequests, "API key quota exceeded"
+			}
+		}
+	}
+	if hasTokenCap {
+		if key.UsedTokens+reservedKeyToks[key.ID] >= key.QuotaTokens {
+			return nil, http.StatusTooManyRequests, "API key token quota exceeded"
+		}
+	}
+
+	isSubscription := group != nil && group.SubscriptionType == store.SubTypeSubscription
+	var uid, kid, sid int64
+	if hasPricing && !isSubscription && user != nil && user.Role != store.RoleAdmin {
+		uid = user.ID
+		reservedUserUSD[uid] += holdUSD
+	}
+	if key != nil {
+		kid = key.ID
+		if hasPricing {
+			reservedKeyUSD[kid] += holdUSD
+		}
+		if hasTokenCap {
+			reservedKeyToks[kid] += holdTokens
+		}
+	}
+	if hasPricing && isSubscription && sub != nil {
+		sid = sub.ID
+		reservedSubUSD[sid] += holdUSD
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			spendReserveMu.Lock()
+			defer spendReserveMu.Unlock()
+			if uid > 0 {
+				reservedUserUSD[uid] -= holdUSD
+				if reservedUserUSD[uid] <= 1e-9 {
+					delete(reservedUserUSD, uid)
+				}
+			}
+			if kid > 0 {
+				if hasPricing {
+					reservedKeyUSD[kid] -= holdUSD
+					if reservedKeyUSD[kid] <= 1e-9 {
+						delete(reservedKeyUSD, kid)
+					}
+				}
+				if hasTokenCap {
+					reservedKeyToks[kid] -= holdTokens
+					if reservedKeyToks[kid] <= 0 {
+						delete(reservedKeyToks, kid)
+					}
+				}
+			}
+			if sid > 0 {
+				reservedSubUSD[sid] -= holdUSD
+				if reservedSubUSD[sid] <= 1e-9 {
+					delete(reservedSubUSD, sid)
+				}
+			}
+		})
+	}, 0, ""
+}
 
 const ctxStoreUserKey = "chat2api.store_user"
 
@@ -40,6 +204,7 @@ type rpmWindow struct {
 var (
 	rpmMu         sync.Mutex
 	rpmWindows    = map[int64]*rpmWindow{}
+	rpmOps        uint64
 	concMu        sync.Mutex
 	userInFlight  = map[int64]int{}
 	authIPRateLim = auth.NewIPRateLimiter()
@@ -52,6 +217,14 @@ func allowGroupRPM(groupID int64, rpm int) bool {
 	nowMinute := time.Now().Unix() / 60
 	rpmMu.Lock()
 	defer rpmMu.Unlock()
+	rpmOps++
+	if rpmOps%256 == 0 || len(rpmWindows) > 1024 {
+		for gid, win := range rpmWindows {
+			if win == nil || win.minute < nowMinute-2 {
+				delete(rpmWindows, gid)
+			}
+		}
+	}
 	w, ok := rpmWindows[groupID]
 	if !ok || w.minute != nowMinute {
 		rpmWindows[groupID] = &rpmWindow{minute: nowMinute, count: 1}
@@ -244,37 +417,52 @@ func V1Auth(c *gin.Context) {
 				common.ErrorResponse(c, http.StatusForbidden, "API key owner account is disabled", nil)
 				return
 			}
+			var activeSub *store.Subscription
+			cfg := st.GetSystemSettings()
 			if group.SubscriptionType == store.SubTypeSubscription {
-				sub := st.GetActiveUserGroupSubscription(user.ID, group.ID)
-				if sub == nil {
+				activeSub = st.GetActiveUserGroupSubscription(user.ID, group.ID)
+				if activeSub == nil {
 					common.ErrorResponse(c, http.StatusForbidden, "active subscription required for this group", nil)
 					return
 				}
-				if ok, reason := st.CheckSubscriptionWindowQuota(sub, group); !ok {
+				if ok, reason := st.CheckSubscriptionWindowQuota(activeSub, group); !ok {
 					common.ErrorResponse(c, http.StatusTooManyRequests, reason, nil)
 					return
 				}
 			} else {
+				if group.IsExclusive && user.Role != store.RoleAdmin {
+					allowed := false
+					for _, gid := range user.AllowedGroups {
+						if gid == group.ID {
+							allowed = true
+							break
+						}
+					}
+					if !allowed {
+						common.ErrorResponse(c, http.StatusForbidden, "API key owner does not have access to this exclusive group", nil)
+						return
+					}
+				}
 				// 余额制：当配置了非零单价且用户非管理员时校验余额 > 0
-				cfg := st.GetSystemSettings()
 				hasPricing := cfg.DefaultInputPricePer1M > 0 || cfg.DefaultOutputPricePer1M > 0 || cfg.ImagePriceUSD > 0
 				if hasPricing && user.Role != store.RoleAdmin && user.Balance <= 0 {
 					common.ErrorResponse(c, http.StatusPaymentRequired, "insufficient account balance", nil)
 					return
 				}
 			}
-			// API Key 滚动窗口限速（5h / 1d / 7d USD）
+			// API Key 滚动窗口限速（5h / 1d / 7d USD，叠加在途预占防止并发穿透）
 			if key.RateLimit5h > 0 || key.RateLimit1d > 0 || key.RateLimit7d > 0 {
 				s5h, s1d, s7d := st.APIKeyWindowSpend(key.ID)
-				if key.RateLimit5h > 0 && s5h >= key.RateLimit5h {
+				inFlightKey := currentReservedKeyUSD(key.ID)
+				if key.RateLimit5h > 0 && (s5h+inFlightKey) >= key.RateLimit5h {
 					common.ErrorResponse(c, http.StatusTooManyRequests, "API key 5h rate limit exceeded", nil)
 					return
 				}
-				if key.RateLimit1d > 0 && s1d >= key.RateLimit1d {
+				if key.RateLimit1d > 0 && (s1d+inFlightKey) >= key.RateLimit1d {
 					common.ErrorResponse(c, http.StatusTooManyRequests, "API key daily rate limit exceeded", nil)
 					return
 				}
-				if key.RateLimit7d > 0 && s7d >= key.RateLimit7d {
+				if key.RateLimit7d > 0 && (s7d+inFlightKey) >= key.RateLimit7d {
 					common.ErrorResponse(c, http.StatusTooManyRequests, "API key weekly rate limit exceeded", nil)
 					return
 				}
@@ -291,6 +479,14 @@ func V1Auth(c *gin.Context) {
 				return
 			}
 			defer release()
+
+			// 在途消费预占：阻止极小余额/配额/订阅余量下通过高并发或大上下文请求免单透支
+			releaseHold, holdCode, holdMsg := reserveInFlightSpendWithSize(c.Request.URL.Path, c.Request.Method, c.Request.ContentLength, cfg, user, key, group, activeSub)
+			if holdCode != 0 {
+				common.ErrorResponse(c, holdCode, holdMsg, nil)
+				return
+			}
+			defer releaseHold()
 
 			c.Request = c.Request.WithContext(store.WithAPIKey(c.Request.Context(), key))
 			c.Next()
@@ -317,11 +513,59 @@ func V1Auth(c *gin.Context) {
 		common.ErrorResponse(c, http.StatusUnauthorized, "Invalid access token for access_token_prefix mode. Use Authorization: Bearer <configured-prefix><real_access_token>.", nil)
 		return
 	}
-	if strings.HasPrefix(authToken, "Bearer eyJhbGciOiJSUzI1NiI") {
+	if appConf.EffectiveAllowDirectJWT() && isValidPassthroughRS256JWT(authToken) && !isStoreOnlyGatewayPath(c.Request.URL.Path) {
 		c.Next()
 		return
 	}
 	common.ErrorResponse(c, http.StatusUnauthorized, incorrectAPIKeyMessage(hasAccessTokenPrefix), nil)
+}
+
+func isStoreOnlyGatewayPath(p string) bool {
+	if store.Get() == nil {
+		return false
+	}
+	return p == "/v1/accTokens" ||
+		p == "/v1/usage" ||
+		strings.HasPrefix(p, "/v1/dashboard/billing")
+}
+
+// isValidPassthroughRS256JWT 校验直传上游 RS256 AccessToken 的三段 JWT 结构、算法与未过期声明，
+// 防止仅凭 "Bearer eyJhbGciOiJSUzI1NiI" 29 字节前缀绕过网关鉴权。
+func isValidPassthroughRS256JWT(authHeader string) bool {
+	if !strings.HasPrefix(authHeader, "Bearer eyJhbGciOiJSUzI1NiI") {
+		return false
+	}
+	raw := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 || len(parts[0]) == 0 || len(parts[1]) == 0 || len(parts[2]) < 32 {
+		return false
+	}
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil || hdr.Alg != "RS256" {
+		return false
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Exp int64  `json:"exp"`
+		Sub string `json:"sub"`
+		Iss string `json:"iss"`
+	}
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return false
+	}
+	if claims.Exp <= time.Now().Unix() {
+		return false
+	}
+	return claims.Sub != "" || claims.Iss != ""
 }
 
 func missingAPIKeyMessage(hasAccessTokenPrefix bool) string {

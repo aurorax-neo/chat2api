@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS verify_codes (
   email TEXT NOT NULL,
   purpose TEXT NOT NULL,
   code_hash TEXT NOT NULL,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
   expires_at INTEGER NOT NULL,
   used_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT 0
@@ -269,9 +270,40 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   detail TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS conversation_affinity (
+  key TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL DEFAULT '',
+  last_message_id TEXT NOT NULL DEFAULT '',
+  account_id INTEGER NOT NULL DEFAULT 0,
+  raw_count INTEGER NOT NULL DEFAULT 0,
+  raw_digest TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS plugins (
+  id TEXT PRIMARY KEY,
+  kind TEXT UNIQUE NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  runtime TEXT NOT NULL DEFAULT 'process',
+  source TEXT NOT NULL DEFAULT 'upload',
+  endpoint_url TEXT NOT NULL DEFAULT '',
+  auth_token TEXT NOT NULL DEFAULT '',
+  binary_path TEXT NOT NULL DEFAULT '',
+  install_dir TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL DEFAULT '',
+  manifest_json TEXT NOT NULL DEFAULT '{}',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'installed',
+  last_error TEXT NOT NULL DEFAULT '',
+  installed_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 
@@ -374,6 +406,8 @@ var additiveColumns = []colDef{
 	{"usage_logs", "duration_ms", "INTEGER NOT NULL DEFAULT 0"},
 	{"usage_logs", "status_code", "INTEGER NOT NULL DEFAULT 200"},
 	{"usage_logs", "created_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"conversation_affinity", "account_id", "INTEGER NOT NULL DEFAULT 0"},
+	{"verify_codes", "failed_attempts", "INTEGER NOT NULL DEFAULT 0"},
 }
 
 const schemaIndexes = `
@@ -387,7 +421,9 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_user_group ON subscriptions(user_id
 CREATE INDEX IF NOT EXISTS idx_usage_logs_created ON usage_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_logs_user_created ON usage_logs(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_logs_key_created ON usage_logs(api_key_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_logs_key_time_cost ON usage_logs(api_key_id, created_at DESC, cost_usd);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(time DESC);
+CREATE INDEX IF NOT EXISTS idx_conversation_affinity_updated ON conversation_affinity(updated_at);
 `
 
 func (s *Store) openDB() error {
@@ -514,6 +550,53 @@ func (s *Store) migrateLegacySchema() error {
 	}
 	_, _ = s.db.Exec(`UPDATE users SET email = lower(trim(email)) WHERE email != lower(trim(email))`)
 
+	// 1b) Legacy v1 users table had inline `username TEXT UNIQUE`, which breaks sub2api email registration
+	// when two users share the same email prefix across different domains (e.g. alice@a.com & alice@b.com).
+	var usersDDL string
+	_ = s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='users'`).Scan(&usersDDL)
+	normUsersDDL := strings.Join(strings.Fields(strings.ToLower(usersDDL)), " ")
+	if strings.Contains(normUsersDDL, "username text unique") {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin users table rebuild: %w", err)
+		}
+		rebuildStmts := []string{
+			`CREATE TABLE users_v2_mig (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				email TEXT NOT NULL DEFAULT '',
+				username TEXT NOT NULL DEFAULT '',
+				password_hash TEXT NOT NULL DEFAULT '',
+				role TEXT NOT NULL DEFAULT 'user',
+				status TEXT NOT NULL DEFAULT 'active',
+				balance REAL NOT NULL DEFAULT 0,
+				balance_tokens INTEGER NOT NULL DEFAULT 0,
+				used_tokens INTEGER NOT NULL DEFAULT 0,
+				concurrency INTEGER NOT NULL DEFAULT 5,
+				allowed_groups TEXT NOT NULL DEFAULT '[]',
+				token_version INTEGER NOT NULL DEFAULT 1,
+				notes TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL DEFAULT 0
+			)`,
+			`INSERT INTO users_v2_mig(id, email, username, password_hash, role, status, balance, balance_tokens, used_tokens, concurrency, allowed_groups, token_version, notes, created_at, updated_at)
+			 SELECT id, COALESCE(email,''), COALESCE(username,''), COALESCE(password_hash,''), COALESCE(role,'user'), COALESCE(status,'active'),
+			        COALESCE(balance,0), COALESCE(balance_tokens,0), COALESCE(used_tokens,0), COALESCE(concurrency,5),
+			        COALESCE(allowed_groups,'[]'), COALESCE(token_version,1), COALESCE(notes,''), COALESCE(created_at,0), COALESCE(updated_at,0)
+			 FROM users`,
+			`DROP TABLE users`,
+			`ALTER TABLE users_v2_mig RENAME TO users`,
+		}
+		for _, stmt := range rebuildStmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("rebuild legacy users table: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit legacy users table rebuild: %w", err)
+		}
+	}
+
 	// 2) Legacy groups.rpm -> groups.rpm_limit
 	if ok, _ := hasCol("groups", "rpm"); ok {
 		_, _ = s.db.Exec(`UPDATE groups SET rpm_limit = rpm WHERE rpm_limit = 0 AND rpm > 0`)
@@ -545,10 +628,10 @@ func (s *Store) migrateLegacySchema() error {
 
 	// 4) Legacy accounts.group_id -> account_groups + legacy flat credential columns -> credentials JSON
 	type legacyAccRow struct {
-		id                                                            int64
-		groupID                                                       int64
-		priority                                                      int
-		credsJSON                                                     string
+		id                                                          int64
+		groupID                                                     int64
+		priority                                                    int
+		credsJSON                                                   string
 		access, refresh, idTok, accID, teamID, puid, email, baseURL string
 	}
 	var accsToFix []legacyAccRow

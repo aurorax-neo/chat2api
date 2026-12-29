@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"chat2api/app/common"
+	"chat2api/app/conf"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -32,7 +34,16 @@ func VerifyTurnstile(ctx context.Context, secretKey, token, remoteIP string) err
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	cli := &http.Client{Timeout: 8 * time.Second}
+	tr := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		TLSHandshakeTimeout: 8 * time.Second,
+	}
+	if proxyURL := strings.TrimSpace(conf.GetApp().Proxy); proxyURL != "" {
+		if err := common.ConfigureTransportProxy(tr, proxyURL); err != nil {
+			return fmt.Errorf("invalid turnstile proxy configuration: %w", err)
+		}
+	}
+	cli := &http.Client{Timeout: 8 * time.Second, Transport: tr}
 	resp, err := cli.Do(req)
 	if err != nil {
 		return fmt.Errorf("turnstile verify request failed: %w", err)

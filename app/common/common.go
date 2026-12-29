@@ -16,7 +16,13 @@ import (
 	jsoniter "github.com/json-iterator/go"
 )
 
+const BodyTooLargeContextKey = "chat2api.body_too_large"
+
 func ErrorResponse(c *gin.Context, code int, msg interface{}, err interface{}) {
+	if c != nil && c.GetBool(BodyTooLargeContextKey) && code == 400 {
+		code = 413
+		msg = "request body too large"
+	}
 	c.AbortWithStatusJSON(code, gin.H{
 		"detail": struct {
 			Code  int         `json:"code"`
@@ -149,24 +155,22 @@ func dirIsExistAndMkdir(dirPath string, isFile bool) bool {
 
 func fileIsExistAndCreat(filePath string, content string) bool {
 	//判断文件是否存在
-	_, err := os.Stat(filePath)
-	if err != nil {
+	if _, err := os.Stat(filePath); err != nil {
 		// 判断文件夹是否存在
 		if isExist := dirIsExistAndMkdir(filePath, true); !isExist {
 			return false
 		}
-		// 创建文件
-		_, err := os.Create(filePath)
+		file, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
 			return false
 		}
+		defer func(f *os.File) {
+			_ = f.Close()
+		}(file)
 		if content != "" {
-			//	写入content
-			file, _ := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0777)
-			_, _ = file.Write([]byte(content))
-			defer func(file *os.File) {
-				_ = file.Close()
-			}(file)
+			if _, err := file.WriteString(content); err != nil {
+				return false
+			}
 		}
 	}
 	return true

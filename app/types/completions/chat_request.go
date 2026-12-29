@@ -46,9 +46,15 @@ func BuildChatRequest(apiReq *ApiReq) *chat.Request {
 
 	model := normalizeModel(apiReq.Model)
 	reasonHints := make([]string, 0)
-	if usesReasonSystemHint(model, apiReq.ReasoningEffort) {
-		// 2026-12 线上协议: 思考模式通过 model=auto + system_hints:["reason"] 触发。
-		model = "auto"
+	if usesReasonSystemHint(model, apiReq.ReasoningEffort) && strings.EqualFold(model, "auto") {
+		// 2026-12 线上协议：思考模式通过 system_hints:["reason"] 触发。
+		// 2026-12-28 实测（免费账号）：
+		//   1) 把调用方显式模型改写成 auto，或给显式模型附加 reason hint，都会被上游按
+		//      auto+reason 路由：model_adjustments=["auto:smaller_model:reached_message_cap"]，
+		//      静默降级为 gpt-6-t-mini-mini(requested_model_experience=instant) —— “降智”根因。
+		//   2) 显式 thinking lane 模型（gpt-6-t-mini 等）本身就是 requested_model_experience=thinking，
+		//      不需要 reason hint；显式 instant 模型（gpt-6 等）加 hint 反而触发降级。
+		// 因此这里只在调用方本来就是 auto 时附加 reason hint，显式模型一律原样透传。
 		reasonHints = append(reasonHints, "reason")
 	}
 
@@ -160,7 +166,7 @@ func chatContentFromOpenAI(content interface{}) chat.Content {
 	textParts := make([]string, 0)
 	imageParts := make([]interface{}, 0)
 	collectOpenAIContent(content, &textParts, &imageParts)
-	text := strings.TrimSpace(strings.Join(textParts, ""))
+	text := strings.Join(textParts, "")
 	if len(imageParts) == 0 {
 		return chat.Content{ContentType: "text", Parts: []interface{}{text}}
 	}

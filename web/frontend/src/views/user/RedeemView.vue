@@ -1,15 +1,15 @@
 <template>
-  <div class="space-y-6">
-    <div>
-      <h1 class="text-xl font-bold text-gray-900 dark:text-white">卡密兑换</h1>
-      <p class="mt-0.5 text-sm text-gray-500 dark:text-dark-400">支持余额充值码、并发提升码和分组订阅码</p>
-    </div>
+  <div class="space-y-5">
+    <PageHeader
+      title="卡密兑换"
+      description="支持余额充值码、并发提升码与分组订阅码，兑换后实时生效"
+    />
 
-    <div class="grid grid-cols-1 items-start gap-6 xl:grid-cols-3">
+    <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-3">
       <div class="card space-y-4 p-6">
-        <div>
-          <h2 class="text-sm font-semibold text-gray-900 dark:text-white">输入兑换码</h2>
-          <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">单次有效，兑换成功后立即到账并更新账户权益</p>
+        <div class="border-b border-border pb-3">
+          <h2 class="text-sm font-semibold text-foreground">输入兑换码</h2>
+          <p class="mt-0.5 text-xs text-muted-foreground">单次有效，兑换成功后立即更新账户余额或权益</p>
         </div>
         <form class="space-y-4" @submit.prevent="handleRedeem">
           <div>
@@ -31,7 +31,7 @@
       </div>
 
       <div class="card overflow-hidden xl:col-span-2">
-        <div class="border-b border-gray-100 px-5 py-3.5 text-sm font-semibold text-gray-900 dark:border-dark-800 dark:text-white">
+        <div class="border-b border-border px-5 py-3.5 text-sm font-semibold text-foreground">
           历史兑换记录
         </div>
         <div class="overflow-x-auto">
@@ -46,18 +46,18 @@
             </thead>
             <tbody>
               <tr v-if="history.length === 0">
-                <td colspan="4" class="px-5 py-10 text-center text-gray-400">暂无兑换记录</td>
+                <td colspan="4" class="px-5 py-10 text-center text-xs text-muted-foreground">暂无兑换记录</td>
               </tr>
               <tr v-for="rc in history" :key="rc.id" class="table-row">
-                <td class="px-5 py-3 font-mono text-xs font-semibold text-gray-800 dark:text-gray-200">{{ rc.code }}</td>
-                <td class="px-4 py-3 text-xs">{{ typeLabel(rc.type) }}</td>
-                <td class="px-4 py-3 font-mono text-xs text-primary-600 dark:text-primary-400">
+                <td class="px-5 py-3 font-mono text-xs font-semibold text-foreground">{{ rc.code }}</td>
+                <td class="px-4 py-3 text-xs text-muted-foreground">{{ typeLabel(rc.type) }}</td>
+                <td class="num px-4 py-3 font-mono text-xs font-medium text-primary">
                   <span v-if="rc.type === 'balance'">{{ formatUSD(rc.value) }}</span>
                   <span v-else-if="rc.type === 'concurrency'">+{{ rc.value }} 并发</span>
                   <span v-else-if="rc.type === 'subscription'">{{ rc.group_name || `#${rc.group_id}` }} · {{ rc.validity_days }}天</span>
                   <span v-else>{{ rc.value }}</span>
                 </td>
-                <td class="px-4 py-3 text-xs text-gray-500 dark:text-dark-400">{{ formatDateTime(rc.used_at) }}</td>
+                <td class="num whitespace-nowrap px-4 py-3 text-xs text-muted-foreground">{{ formatDateTime(rc.used_at) }}</td>
               </tr>
             </tbody>
           </table>
@@ -69,8 +69,9 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import Icon from '@/components/icons/Icon.vue'
 import { userApi } from '@/api/user'
+import Icon from '@/components/icons/Icon.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import type { RedeemCode } from '@/types/api'
@@ -94,7 +95,11 @@ function typeLabel(t: string): string {
 }
 
 async function loadHistory() {
-  history.value = await userApi.listRedeemHistory()
+  try {
+    history.value = await userApi.listRedeemHistory()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '加载兑换历史失败')
+  }
 }
 
 async function handleRedeem() {

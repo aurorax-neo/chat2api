@@ -28,9 +28,23 @@ func runMonitorCheck(ctx context.Context, st *store.Store, m *store.Monitor) *st
 	if kind == platform.ChatGPT {
 		ok, errMsg = checkChatGPTMonitor(st, m)
 	} else if adapter := platform.GetAdapter(kind); adapter != nil {
-		creds := monitorCredentials(st, m, string(kind))
-		if creds == nil {
+		creds, credErr := monitorCredentials(st, m, string(kind))
+		if credErr != nil {
+			errMsg = credErr.Error()
+		} else if creds == nil {
 			errMsg = "no active account available for monitor"
+		} else if tester, hasTester := adapter.(platform.AccountTester); hasTester {
+			res, err := tester.TestAccount(ctx, creds)
+			if err != nil {
+				errMsg = err.Error()
+			} else if !res.OK {
+				errMsg = strings.TrimSpace(res.Error)
+				if errMsg == "" {
+					errMsg = "account test returned unhealthy"
+				}
+			} else {
+				ok = true
+			}
 		} else {
 			models, err := adapter.Models(ctx, creds)
 			if err != nil {
@@ -43,8 +57,10 @@ func runMonitorCheck(ctx context.Context, st *store.Store, m *store.Monitor) *st
 		}
 	} else if m.GroupID > 0 {
 		// 未注册 adapter 的预留平台只检查分组下是否存在可用账号
-		creds := monitorCredentials(st, m, string(kind))
-		if creds == nil {
+		creds, credErr := monitorCredentials(st, m, string(kind))
+		if credErr != nil {
+			errMsg = credErr.Error()
+		} else if creds == nil {
 			errMsg = "no active account in group"
 		} else {
 			ok = true
@@ -59,11 +75,12 @@ func runMonitorCheck(ctx context.Context, st *store.Store, m *store.Monitor) *st
 	return st.RecordMonitorResult(m.ID, ok, latency, errMsg)
 }
 
-// monitorCredentials 选择一个用于探测的账号凭证。
-func monitorCredentials(st *store.Store, m *store.Monitor, kind string) *platform.Credentials {
+// monitorCredentials 选择一个用于探测的账号凭证（Fail-Closed：跳过或拒绝绑定代理已停用的账号）。
+func monitorCredentials(st *store.Store, m *store.Monitor, kind string) (*platform.Credentials, error) {
 	if st == nil {
-		return nil
+		return nil, nil
 	}
+	fallbackProxy := strings.TrimSpace(conf.GetApp().Proxy)
 	for _, a := range st.ListAccounts() {
 		if a.Status != store.StatusActive || a.Platform != kind {
 			continue
@@ -83,19 +100,36 @@ func monitorCredentials(st *store.Store, m *store.Monitor, kind string) *platfor
 				continue
 			}
 		}
+		proxyURL, proxyErr := st.ResolveAccountProxyURL(a, fallbackProxy)
+		if proxyErr != nil {
+			if m.AccountID != 0 {
+				return nil, proxyErr
+			}
+			continue
+		}
+		extra := make(map[string]string, len(a.Extra)+1)
+		for k, v := range a.Extra {
+			extra[k] = v
+		}
+		if strings.TrimSpace(extra["device_id"]) == "" {
+			extra["device_id"] = a.EffectiveDeviceID()
+		}
 		return &platform.Credentials{
 			AccountID: a.ID, Name: a.Name, Platform: a.Platform,
-			AccessToken: a.AccessToken, RefreshToken: a.RefreshToken, IDToken: a.IDToken,
+			AccessToken: a.AccessToken, RefreshToken: a.RefreshToken, SessionToken: a.SessionToken, IDToken: a.IDToken,
 			UpstreamAccountID: a.AccountID, TeamUserID: a.TeamUserID, PUID: a.PUID,
-			ProxyURL: st.ProxyURL(a.ProxyID), BaseURL: a.BaseURL, Extra: a.Extra,
-		}
+			ProxyURL: proxyURL, BaseURL: a.BaseURL, Extra: extra,
+		}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // checkChatGPTMonitor 通过浏览器一致请求头检查 ChatGPT 账号 token 是否有效。
 func checkChatGPTMonitor(st *store.Store, m *store.Monitor) (bool, string) {
-	creds := monitorCredentials(st, m, string(platform.ChatGPT))
+	creds, credErr := monitorCredentials(st, m, string(platform.ChatGPT))
+	if credErr != nil {
+		return false, credErr.Error()
+	}
 	if creds == nil {
 		return false, "no active chatgpt account available for monitor"
 	}
@@ -113,12 +147,13 @@ func checkChatGPTMonitor(st *store.Store, m *store.Monitor) (bool, string) {
 		proxy = strings.TrimSpace(appConf.Proxy)
 	}
 	ok, err := chatgpt_backend.ProbeAccountWithOptions(creds.AccessToken, chatgpt_backend.ProbeOptions{
-		BaseURL:    baseURL,
-		Proxy:      proxy,
-		DeviceID:   strings.TrimSpace(creds.Extra["device_id"]),
-		TeamUserID: strings.TrimSpace(creds.TeamUserID),
-		PUID:       strings.TrimSpace(creds.PUID),
-		Locale:     strings.TrimSpace(creds.Extra["locale"]),
+		BaseURL:      baseURL,
+		Proxy:        proxy,
+		DeviceID:     strings.TrimSpace(creds.Extra["device_id"]),
+		TeamUserID:   strings.TrimSpace(creds.TeamUserID),
+		PUID:         strings.TrimSpace(creds.PUID),
+		Locale:       strings.TrimSpace(creds.Extra["locale"]),
+		SessionToken: strings.TrimSpace(creds.SessionToken),
 	})
 	if err != nil {
 		return false, err.Error()
@@ -183,37 +218,37 @@ func checkDueMonitors(ctx context.Context) {
 
 // ─── 内容审核（请求侧） ─────────────────────────────────────────────────────
 
-// applyRequestModeration 对请求中最后一条 user 消息做审核：block 拒绝、mask 改写。
+// applyRequestModeration 对请求中全部非 assistant 消息（system/developer/user/tool）做审核：block 拒绝、mask 改写。
 // 返回 false 表示已写出拒绝响应，调用方应直接 return。
 func applyRequestModeration(c *gin.Context, messages []completions.ApiMessage) ([]completions.ApiMessage, bool) {
 	st := store.Get()
 	if st == nil || len(messages) == 0 {
 		return messages, true
 	}
-	// 收集可审核文本（最后一条 user 消息）
-	idx := -1
-	for i := len(messages) - 1; i >= 0; i-- {
-		if strings.TrimSpace(messages[i].Role) == "user" {
-			idx = i
-			break
+	var out []completions.ApiMessage
+	for i := range messages {
+		role := strings.ToLower(strings.TrimSpace(messages[i].Role))
+		if role == "assistant" {
+			continue
+		}
+		text := apiMessageContentText(messages[i].Content)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		decision := st.ModerateRequest(text)
+		if decision.Blocked {
+			common.ErrorResponse(c, 400, "content blocked by moderation policy: "+decision.Rule, nil)
+			return messages, false
+		}
+		if decision.Action == "mask" && decision.Text != text {
+			if out == nil {
+				out = make([]completions.ApiMessage, len(messages))
+				copy(out, messages)
+			}
+			out[i].Content = maskMessageContentInPlace(st, out[i].Content, decision.Text)
 		}
 	}
-	if idx < 0 {
-		return messages, true
-	}
-	text := apiMessageContentText(messages[idx].Content)
-	if strings.TrimSpace(text) == "" {
-		return messages, true
-	}
-	decision := st.ModerateRequest(text)
-	if decision.Blocked {
-		common.ErrorResponse(c, 400, "content blocked by moderation policy: "+decision.Rule, nil)
-		return messages, false
-	}
-	if decision.Action == "mask" && decision.Text != text {
-		out := make([]completions.ApiMessage, len(messages))
-		copy(out, messages)
-		out[idx].Content = maskMessageContentInPlace(st, out[idx].Content, decision.Text)
+	if out != nil {
 		return out, true
 	}
 	return messages, true
@@ -273,72 +308,139 @@ func apiMessageContentText(content interface{}) string {
 	}
 }
 
-// applyResponsesRequestModeration 对 Responses API 请求的 input 做审核。
+// applyResponsesRequestModeration 对 Responses API 请求的 instructions 与全部非 assistant 输入项做审核。
 func applyResponsesRequestModeration(c *gin.Context, apiReq *responses.ApiReq) bool {
 	st := store.Get()
 	if st == nil || apiReq == nil {
 		return true
 	}
-	text := responsesInputLastUserText(apiReq.Input)
-	if strings.TrimSpace(text) == "" {
-		// instructions 也可能包含恶意内容，但按最后用户输入策略只审 input 字符串
-		if s, ok := apiReq.Input.(string); ok {
-			text = s
+	if strings.TrimSpace(apiReq.Instructions) != "" {
+		dec := st.ModerateRequest(apiReq.Instructions)
+		if dec.Blocked {
+			common.ErrorResponse(c, 400, "content blocked by moderation policy: "+dec.Rule, nil)
+			return false
+		}
+		if dec.Action == "mask" && dec.Text != apiReq.Instructions {
+			apiReq.Instructions = dec.Text
 		}
 	}
-	if strings.TrimSpace(text) == "" {
+	switch v := apiReq.Input.(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return true
+		}
+		dec := st.ModerateRequest(v)
+		if dec.Blocked {
+			common.ErrorResponse(c, 400, "content blocked by moderation policy: "+dec.Rule, nil)
+			return false
+		}
+		if dec.Action == "mask" && dec.Text != v {
+			apiReq.Input = dec.Text
+		}
+		return true
+	case map[string]interface{}:
+		moderated, ok := moderateResponsesInputMap(c, st, v)
+		if !ok {
+			return false
+		}
+		if moderated != nil {
+			apiReq.Input = moderated
+		}
+		return true
+	case []interface{}:
+		var out []interface{}
+		for i, rawItem := range v {
+			if s, ok := rawItem.(string); ok {
+				if strings.TrimSpace(s) == "" {
+					continue
+				}
+				dec := st.ModerateRequest(s)
+				if dec.Blocked {
+					common.ErrorResponse(c, 400, "content blocked by moderation policy: "+dec.Rule, nil)
+					return false
+				}
+				if dec.Action == "mask" && dec.Text != s {
+					if out == nil {
+						out = make([]interface{}, len(v))
+						copy(out, v)
+					}
+					out[i] = dec.Text
+				}
+				continue
+			}
+			item, ok := rawItem.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			moderated, allowed := moderateResponsesInputMap(c, st, item)
+			if !allowed {
+				return false
+			}
+			if moderated != nil {
+				if out == nil {
+					out = make([]interface{}, len(v))
+					copy(out, v)
+				}
+				out[i] = moderated
+			}
+		}
+		if out != nil {
+			apiReq.Input = out
+		}
+		return true
+	default:
+		text := apiMessageContentText(apiReq.Input)
+		if strings.TrimSpace(text) != "" {
+			if dec := st.ModerateRequest(text); dec.Blocked {
+				common.ErrorResponse(c, 400, "content blocked by moderation policy: "+dec.Rule, nil)
+				return false
+			}
+		}
 		return true
 	}
-	decision := st.ModerateRequest(text)
-	if decision.Blocked {
-		common.ErrorResponse(c, 400, "content blocked by moderation policy: "+decision.Rule, nil)
-		return false
-	}
-	if decision.Action == "mask" && decision.Text != text {
-		if _, ok := apiReq.Input.(string); ok {
-			apiReq.Input = decision.Text
-		} else {
-			apiReq.Input = replaceResponsesLastUserText(st, apiReq.Input, decision.Text)
-		}
-	}
-	return true
 }
 
-func responsesInputLastUserText(input interface{}) string {
-	messages := completionMessagesFromResponseInput(input)
-	for i := len(messages) - 1; i >= 0; i-- {
-		if strings.TrimSpace(messages[i].Role) == "user" {
-			return apiMessageContentText(messages[i].Content)
+func moderateResponsesInputMap(c *gin.Context, st *store.Store, item map[string]interface{}) (map[string]interface{}, bool) {
+	role, _ := item["role"].(string)
+	if strings.EqualFold(strings.TrimSpace(role), "assistant") {
+		return nil, true
+	}
+	var cp map[string]interface{}
+	ensureCopy := func() map[string]interface{} {
+		if cp == nil {
+			cp = make(map[string]interface{}, len(item))
+			for k, val := range item {
+				cp[k] = val
+			}
+		}
+		return cp
+	}
+	if content, hasContent := item["content"]; hasContent {
+		text := apiMessageContentText(content)
+		if strings.TrimSpace(text) != "" {
+			dec := st.ModerateRequest(text)
+			if dec.Blocked {
+				common.ErrorResponse(c, 400, "content blocked by moderation policy: "+dec.Rule, nil)
+				return nil, false
+			}
+			if dec.Action == "mask" && dec.Text != text {
+				ensureCopy()["content"] = maskMessageContentInPlace(st, content, dec.Text)
+			}
 		}
 	}
-	return ""
-}
-
-func replaceResponsesLastUserText(st *store.Store, input interface{}, newText string) interface{} {
-	items, ok := input.([]interface{})
-	if !ok {
-		return newText
+	for _, field := range []string{"output", "text"} {
+		if strVal, ok := item[field].(string); ok && strings.TrimSpace(strVal) != "" {
+			dec := st.ModerateRequest(strVal)
+			if dec.Blocked {
+				common.ErrorResponse(c, 400, "content blocked by moderation policy: "+dec.Rule, nil)
+				return nil, false
+			}
+			if dec.Action == "mask" && dec.Text != strVal {
+				ensureCopy()[field] = dec.Text
+			}
+		}
 	}
-	out := make([]interface{}, len(items))
-	copy(out, items)
-	for i := len(out) - 1; i >= 0; i-- {
-		item, ok := out[i].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		role, _ := item["role"].(string)
-		if role != "" && role != "user" {
-			continue
-		}
-		cp := make(map[string]interface{}, len(item))
-		for k, v := range item {
-			cp[k] = v
-		}
-		cp["content"] = maskMessageContentInPlace(st, item["content"], newText)
-		out[i] = cp
-		return out
-	}
-	return out
+	return cp, true
 }
 
 var _ = fmt.Sprintf

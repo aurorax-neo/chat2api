@@ -42,6 +42,7 @@ type chatgptSessionPayload struct {
 		Locale   string `json:"locale"`
 		DeviceID string `json:"deviceId"`
 		Country  string `json:"country"`
+		IP       string `json:"ip"`
 	} `json:"statsigContext"`
 	// 兼容 Codex CLI auth.json 嵌套结构
 	Tokens *struct {
@@ -194,6 +195,9 @@ func convertSessionPayloadToAccountInput(p chatgptSessionPayload) (store.Account
 		if v := strings.TrimSpace(p.StatsigContext.Country); v != "" {
 			extra["country"] = v
 		}
+		if v := strings.TrimSpace(p.StatsigContext.IP); v != "" {
+			extra["login_ip"] = v
+		}
 	}
 
 	notes := ""
@@ -274,7 +278,7 @@ func V1AdminImportAccounts(c *gin.Context) {
 	if st == nil {
 		return
 	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(c.Request.Body, 8*1024*1024))
+	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil || len(bodyBytes) == 0 {
 		RespError(c, http.StatusBadRequest, "invalid request body")
 		return
@@ -344,9 +348,7 @@ func V1AdminImportAccounts(c *gin.Context) {
 				if in.AccountID != "" {
 					upd.AccountID = &in.AccountID
 				}
-				if in.TeamUserID != "" {
-					upd.TeamUserID = &in.TeamUserID
-				}
+				upd.TeamUserID = &in.TeamUserID
 				if in.Email != "" {
 					upd.Email = &in.Email
 				}
@@ -404,6 +406,10 @@ func V1AdminImportAccounts(c *gin.Context) {
 		RespError(c, http.StatusBadRequest, strings.Join(errs, "; "))
 		return
 	}
+	if createdCnt > 0 || updatedCnt > 0 {
+		InvalidateUpstreamModelsCache()
+		InvalidatePluginModelsCache(store.PlatformChatGPT)
+	}
 	recordAdminAudit(c, "account.import_session", fmt.Sprintf("created=%d updated=%d", createdCnt, updatedCnt), fmt.Sprintf("errors=%d", len(errs)))
 	RespSuccess(c, gin.H{
 		"created":  createdCnt,
@@ -428,7 +434,7 @@ func refreshChatGPTAccountViaSession(acc *store.Account, baseURL, proxyURL strin
 
 	res, err := chatgpt_backend.RefreshAccessTokenViaSession(
 		acc.SessionToken,
-		strings.TrimSpace(acc.Extra["device_id"]),
+		acc.EffectiveDeviceID(),
 		baseURL,
 		proxyURL,
 		forceRefresh,

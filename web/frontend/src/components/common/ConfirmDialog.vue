@@ -1,6 +1,6 @@
 <template>
   <BaseModal :show="show" :title="title" width="sm" @close="emit('cancel')">
-    <p class="text-sm leading-relaxed text-gray-600 dark:text-dark-300">{{ message }}</p>
+    <p class="text-sm leading-relaxed text-muted-foreground">{{ message }}</p>
     <template #footer>
       <button type="button" class="btn-secondary btn-sm" @click="emit('cancel')">取消</button>
       <button

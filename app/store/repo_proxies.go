@@ -23,20 +23,33 @@ func scanProxy(scanner interface{ Scan(...any) error }) (*Proxy, error) {
 		p.LastCheckAt = &t
 	}
 	p.LastOK = lastOK != 0
-	if p.Host != "" {
-		p.URL = p.BuildURL()
-	}
+	p.HasPassword = p.Password != ""
+	p.URL = p.RedactedURL()
 	p.CreatedAt = fromUnix(created)
 	p.UpdatedAt = fromUnix(updated)
 	return p, nil
 }
 
 func (s *Store) hydrateProxyCounts(proxies []*Proxy) {
+	if len(proxies) == 0 {
+		return
+	}
+	byID := make(map[int64]*Proxy, len(proxies))
 	for _, p := range proxies {
-		if p == nil {
-			continue
+		if p != nil {
+			byID[p.ID] = p
 		}
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE proxy_id = ?`, p.ID).Scan(&p.AccountCnt)
+	}
+	if rows, err := s.db.Query(`SELECT proxy_id, COUNT(*) FROM accounts WHERE proxy_id > 0 GROUP BY proxy_id`); err == nil {
+		for rows.Next() {
+			var pid, cnt int64
+			if rows.Scan(&pid, &cnt) == nil {
+				if pr, ok := byID[pid]; ok {
+					pr.AccountCnt = cnt
+				}
+			}
+		}
+		_ = rows.Close()
 	}
 }
 
@@ -46,8 +59,8 @@ func (s *Store) ListProxiesPage(p PageParams) PageResult[*Proxy] {
 	var args []any
 	if q := strings.TrimSpace(p.Search); q != "" {
 		like := "%" + strings.ToLower(q) + "%"
-		where = append(where, `(lower(name) LIKE ? OR lower(host) LIKE ? OR lower(url) LIKE ?)`)
-		args = append(args, like, like, like)
+		where = append(where, `(lower(name) LIKE ? OR lower(host) LIKE ? OR lower(username) LIKE ? OR lower(exit_ip) LIKE ?)`)
+		args = append(args, like, like, like, like)
 	}
 	if st := strings.ToLower(strings.TrimSpace(p.Status)); st != "" {
 		where = append(where, `status = ?`)
@@ -68,13 +81,13 @@ func (s *Store) ListProxiesPage(p PageParams) PageResult[*Proxy] {
 	if err != nil {
 		return NewPageResult([]*Proxy{}, total, page, pageSize)
 	}
-	defer rows.Close()
 	items := make([]*Proxy, 0)
 	for rows.Next() {
 		if pr, err := scanProxy(rows); err == nil {
 			items = append(items, pr)
 		}
 	}
+	_ = rows.Close()
 	s.hydrateProxyCounts(items)
 	return NewPageResult(items, total, page, pageSize)
 }
@@ -84,13 +97,13 @@ func (s *Store) ListAllProxies() []*Proxy {
 	if err != nil {
 		return []*Proxy{}
 	}
-	defer rows.Close()
 	items := make([]*Proxy, 0)
 	for rows.Next() {
 		if pr, err := scanProxy(rows); err == nil {
 			items = append(items, pr)
 		}
 	}
+	_ = rows.Close()
 	s.hydrateProxyCounts(items)
 	return items
 }
@@ -107,7 +120,7 @@ func (s *Store) GetProxy(id int64) *Proxy {
 	return p
 }
 
-// ProxyURL 返回活跃代理的完整连接 URL（停用或不存在返回空串，自动回退全局代理）。
+// ProxyURL 返回活跃代理的完整连接 URL（停用或不存在返回空串）。
 func (s *Store) ProxyURL(id int64) string {
 	if id <= 0 {
 		return ""
@@ -117,6 +130,24 @@ func (s *Store) ProxyURL(id int64) string {
 		return ""
 	}
 	return p.BuildURL()
+}
+
+// ResolveAccountProxyURL 解析账号的有效出站代理（Fail-Closed：若账号显式绑定了 ProxyID > 0 但该代理已停用或不存在，返回明确错误，绝不退回源站直连）。
+func (s *Store) ResolveAccountProxyURL(acc *Account, fallbackGlobal string) (string, error) {
+	if acc == nil || acc.ProxyID <= 0 {
+		return strings.TrimSpace(fallbackGlobal), nil
+	}
+	if s == nil {
+		return "", fmt.Errorf("bound proxy #%d cannot be verified (store unavailable)", acc.ProxyID)
+	}
+	p := s.GetProxy(acc.ProxyID)
+	if p == nil {
+		return "", fmt.Errorf("bound proxy #%d does not exist", acc.ProxyID)
+	}
+	if p.Status != StatusActive {
+		return "", fmt.Errorf("bound proxy %q (#%d) is disabled", p.Name, acc.ProxyID)
+	}
+	return p.BuildURL(), nil
 }
 
 func normalizeProxyInput(in ProxyInput) (ProxyInput, error) {
@@ -214,7 +245,10 @@ func (s *Store) UpdateProxy(id int64, upd ProxyUpdate) (*Proxy, error) {
 		if err != nil {
 			return nil, err
 		}
-		p.Protocol, p.Host, p.Port, p.Username, p.Password = parsed.Protocol, parsed.Host, parsed.Port, parsed.Username, parsed.Password
+		p.Protocol, p.Host, p.Port, p.Username = parsed.Protocol, parsed.Host, parsed.Port, parsed.Username
+		if parsed.Password != "" && parsed.Password != "******" {
+			p.Password = parsed.Password
+		}
 	}
 	if upd.Name != nil && strings.TrimSpace(*upd.Name) != "" {
 		p.Name = strings.TrimSpace(*upd.Name)
@@ -240,7 +274,9 @@ func (s *Store) UpdateProxy(id int64, upd ProxyUpdate) (*Proxy, error) {
 	if upd.Username != nil {
 		p.Username = *upd.Username
 	}
-	if upd.Password != nil {
+	if upd.ClearPassword != nil && *upd.ClearPassword {
+		p.Password = ""
+	} else if upd.Password != nil && *upd.Password != "" {
 		p.Password = *upd.Password
 	}
 	if upd.Status != nil {

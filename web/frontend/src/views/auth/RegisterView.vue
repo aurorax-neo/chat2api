@@ -1,21 +1,22 @@
 <template>
   <AuthLayout>
-    <!-- Closed registration notice -->
-    <div v-if="appStore.publicSettingsLoaded && !appStore.publicSettings.registration_enabled" class="py-4 text-center">
-      <div class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:text-amber-300">
-        <Icon name="lock" size="lg" />
+    <div v-if="appStore.publicSettingsLoaded && !appStore.publicSettings.registration_enabled" class="py-3 text-center">
+      <div class="mx-auto mb-3.5 flex h-11 w-11 items-center justify-center rounded-card border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400">
+        <Icon name="lock" size="md" />
       </div>
-      <h2 class="text-lg font-bold text-gray-900 dark:text-white">暂未开放公开注册</h2>
-      <p class="mt-2 text-sm text-gray-500 dark:text-dark-400">
-        管理员已关闭自助注册功能。请联系管理员创建账号，或返回登录页使用已有账号登录。
+      <h2 class="text-base font-semibold text-foreground">暂未开放公开注册</h2>
+      <p class="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+        管理员已关闭自助注册功能，请联系管理员开通账号后登录。
       </p>
-      <RouterLink to="/login" class="btn-primary mt-6 w-full py-2.5">返回登录</RouterLink>
+      <RouterLink to="/login" draggable="false" class="btn-primary mt-5 h-11 w-full sm:h-10">
+        返回登录
+      </RouterLink>
     </div>
 
     <template v-else>
       <div class="mb-5">
-        <h2 class="text-xl font-bold text-gray-900 dark:text-white">创建账号</h2>
-        <p class="mt-1 text-sm text-gray-500 dark:text-dark-400">注册后即可在控制台创建专属 API Key</p>
+        <h2 class="text-lg font-semibold text-foreground">创建账号</h2>
+        <p class="mt-0.5 text-xs text-muted-foreground">注册后即可在控制台创建专属 API Key</p>
       </div>
 
       <form class="space-y-4" @submit.prevent="handleSubmit">
@@ -27,11 +28,11 @@
             type="email"
             required
             placeholder="you@example.com"
-            class="input"
+            class="input h-11 sm:h-10"
           />
           <p
             v-if="appStore.publicSettings.registration_email_suffix_whitelist?.length"
-            class="mt-1 text-[11px] text-gray-500 dark:text-dark-400"
+            class="mt-1 text-[11px] text-muted-foreground"
           >
             仅支持邮箱后缀：{{ appStore.publicSettings.registration_email_suffix_whitelist.join('、') }}
           </p>
@@ -47,11 +48,11 @@
               required
               maxlength="6"
               placeholder="6 位数字验证码"
-              class="input font-mono"
+              class="input h-11 font-mono sm:h-10"
             />
             <button
               type="button"
-              class="btn-secondary shrink-0 whitespace-nowrap"
+              class="btn-secondary h-11 shrink-0 whitespace-nowrap sm:h-10"
               :disabled="sendingCode || countdown > 0 || !form.email"
               @click="handleSendCode"
             >
@@ -62,7 +63,7 @@
 
         <div>
           <label class="input-label" for="reg-username">昵称（可选）</label>
-          <input id="reg-username" v-model.trim="form.username" type="text" placeholder="默认使用邮箱前缀" class="input" />
+          <input id="reg-username" v-model.trim="form.username" type="text" placeholder="默认使用邮箱前缀" class="input h-11 sm:h-10" />
         </div>
 
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -75,7 +76,7 @@
               required
               minlength="6"
               placeholder="至少 6 位"
-              class="input"
+              class="input h-11 sm:h-10"
             />
           </div>
           <div>
@@ -87,7 +88,7 @@
               required
               minlength="6"
               placeholder="再次输入密码"
-              class="input"
+              class="input h-11 sm:h-10"
             />
           </div>
         </div>
@@ -100,9 +101,9 @@
             type="text"
             required
             placeholder="例如 INV-XXXXXX"
-            class="input font-mono uppercase"
+            class="input h-11 font-mono uppercase sm:h-10"
           />
-          <p v-if="inviteStatus" class="mt-1 text-xs" :class="inviteValid ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'">
+          <p v-if="inviteStatus" class="mt-1 text-xs" :class="inviteValid ? 'text-emerald-600 dark:text-emerald-400' : 'text-destructive'">
             {{ inviteStatus }}
           </p>
         </div>
@@ -114,9 +115,9 @@
             v-model.trim="form.promo_code"
             type="text"
             placeholder="输入优惠码领取注册赠送余额"
-            class="input font-mono uppercase"
+            class="input h-11 font-mono uppercase sm:h-10"
           />
-          <p v-if="promoStatus" class="mt-1 text-xs" :class="promoBonus !== null ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'">
+          <p v-if="promoStatus" class="mt-1 text-xs" :class="promoBonus !== null ? 'text-emerald-600 dark:text-emerald-400' : 'text-destructive'">
             {{ promoStatus }}
           </p>
         </div>
@@ -129,11 +130,14 @@
           @expire="() => (turnstileToken = '')"
         />
 
-        <p v-if="errorMsg" class="rounded-xl bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-600 dark:bg-rose-500/15 dark:text-rose-300">
+        <p
+          v-if="errorMsg"
+          class="rounded-control border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive"
+        >
           {{ errorMsg }}
         </p>
 
-        <button type="submit" class="btn-primary w-full py-2.5" :disabled="submitting">
+        <button type="submit" class="btn-primary h-11 w-full sm:h-10" :disabled="submitting">
           {{ submitting ? '注册中...' : '完成注册' }}
         </button>
       </form>
@@ -141,7 +145,7 @@
 
     <template #footer>
       已有账号？
-      <RouterLink to="/login" class="font-semibold text-primary-600 hover:text-primary-500 dark:text-primary-400">
+      <RouterLink to="/login" draggable="false" class="font-medium text-primary hover:underline">
         返回登录
       </RouterLink>
     </template>
@@ -151,10 +155,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
-import AuthLayout from '@/components/layout/AuthLayout.vue'
-import Icon from '@/components/icons/Icon.vue'
-import TurnstileWidget from '@/components/common/TurnstileWidget.vue'
 import { authApi } from '@/api/auth'
+import TurnstileWidget from '@/components/common/TurnstileWidget.vue'
+import Icon from '@/components/icons/Icon.vue'
+import AuthLayout from '@/components/layout/AuthLayout.vue'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
@@ -200,20 +204,26 @@ onBeforeUnmount(() => {
   if (promoDebounce) clearTimeout(promoDebounce)
 })
 
+let inviteSeq = 0
+let promoSeq = 0
+
 watch(
   () => form.invitation_code,
   (val) => {
     inviteValid.value = false
     inviteStatus.value = ''
     if (inviteDebounce) clearTimeout(inviteDebounce)
+    const seq = ++inviteSeq
     const code = val.trim()
     if (!code || !appStore.publicSettings.invitation_code_enabled) return
     inviteDebounce = setTimeout(async () => {
       try {
         await authApi.validateInvitationCode(code)
+        if (seq !== inviteSeq) return
         inviteValid.value = true
         inviteStatus.value = '邀请码有效'
       } catch (err) {
+        if (seq !== inviteSeq) return
         inviteValid.value = false
         inviteStatus.value = err instanceof Error ? err.message : '邀请码无效'
       }
@@ -227,14 +237,17 @@ watch(
     promoBonus.value = null
     promoStatus.value = ''
     if (promoDebounce) clearTimeout(promoDebounce)
+    const seq = ++promoSeq
     const code = val.trim()
     if (!code || !appStore.publicSettings.promo_code_enabled) return
     promoDebounce = setTimeout(async () => {
       try {
         const res = await authApi.validatePromoCode(code)
+        if (seq !== promoSeq) return
         promoBonus.value = res.bonus_amount
         promoStatus.value = `优惠码有效：注册额外赠送 $${res.bonus_amount.toFixed(2)}`
       } catch (err) {
+        if (seq !== promoSeq) return
         promoBonus.value = null
         promoStatus.value = err instanceof Error ? err.message : '优惠码无效'
       }
@@ -266,7 +279,6 @@ async function handleSendCode() {
     errorMsg.value = err instanceof Error ? err.message : '验证码发送失败'
   } finally {
     sendingCode.value = false
-    // Turnstile token 为一次性凭证，发送验证码消耗后必须重置，避免提交注册时复用失效 token。
     if (appStore.publicSettings.turnstile_enabled) {
       turnstileToken.value = ''
       turnstileRef.value?.reset()

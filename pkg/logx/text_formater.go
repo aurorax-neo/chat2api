@@ -3,6 +3,7 @@ package logx
 import (
 	"bytes"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -20,12 +21,14 @@ func (f *TextFormatter) Format(entry *Entry) ([]byte, error) {
 		_, _ = fmt.Fprintf(b, "Func %v():%d\n", entry.Caller.Function, entry.Caller.Line)
 	}
 
-	_, _ = fmt.Fprintf(b, "%s %s", entry.Time.Format("2006-01-02 15:04:05:06"), paddedLevel(entry.Level.String()))
+	_, _ = fmt.Fprintf(b, "%s %s", entry.Time.Format("2006-01-02 15:04:05.000"), paddedLevel(entry.Level.String()))
+
+	consumed := make(map[string]bool, 12)
 
 	tagText := "-"
 	if tag, ok := entry.Data[TagKey]; ok {
 		tagText = strings.ToUpper(fmt.Sprintf("%v", tag))
-		delete(entry.Data, TagKey)
+		consumed[TagKey] = true
 	}
 	_, _ = fmt.Fprintf(b, "%-8s ", tagText)
 
@@ -33,7 +36,7 @@ func (f *TextFormatter) Format(entry *Entry) ([]byte, error) {
 
 	if schoolId, ok := entry.Data[SchoolIDKey]; ok {
 		_, _ = fmt.Fprintf(b, "[%v]\t", schoolId)
-		delete(entry.Data, SchoolIDKey)
+		consumed[SchoolIDKey] = true
 	}
 
 	{
@@ -41,31 +44,34 @@ func (f *TextFormatter) Format(entry *Entry) ([]byte, error) {
 		username, unameOk := entry.Data[UsernameKey]
 		if uidOk && unameOk {
 			_, _ = fmt.Fprintf(b, "[%v(%v)]\t", username, userId)
-			delete(entry.Data, UserIDKey)
-			delete(entry.Data, UsernameKey)
+			consumed[UserIDKey] = true
+			consumed[UsernameKey] = true
 		}
 	}
 
 	if gUuid, ok := entry.Data[GuuIDKey]; ok {
 		_, _ = fmt.Fprintf(b, "%s\t", gUuid)
-		delete(entry.Data, GuuIDKey)
+		consumed[GuuIDKey] = true
 	}
 
 	if traceId, ok := entry.Data[TraceIdKey]; ok {
 		_, _ = fmt.Fprintf(b, " trace=%v", traceId)
-		delete(entry.Data, TraceIdKey)
+		consumed[TraceIdKey] = true
 	}
 
 	if stack, ok := entry.Data[StackKey]; ok {
 		_, _ = fmt.Fprintf(b, "%s\t", stack)
-		delete(entry.Data, StackKey)
+		consumed[StackKey] = true
 	}
 
-	if len(entry.Data) > 0 {
+	if len(entry.Data) > len(consumed) {
 		writeField := func(key string) {
+			if consumed[key] {
+				return
+			}
 			if value, ok := entry.Data[key]; ok {
 				_, _ = fmt.Fprintf(b, " %s=%v", key, value)
-				delete(entry.Data, key)
+				consumed[key] = true
 			}
 		}
 		writeField("client")
@@ -73,8 +79,16 @@ func (f *TextFormatter) Format(entry *Entry) ([]byte, error) {
 		writeField("status")
 		writeField("latency")
 		writeField("path")
-		for key, value := range entry.Data {
-			_, _ = fmt.Fprintf(b, " %s=%v", key, value)
+
+		rest := make([]string, 0, len(entry.Data))
+		for key := range entry.Data {
+			if !consumed[key] {
+				rest = append(rest, key)
+			}
+		}
+		sort.Strings(rest)
+		for _, key := range rest {
+			_, _ = fmt.Fprintf(b, " %s=%v", key, entry.Data[key])
 		}
 	}
 

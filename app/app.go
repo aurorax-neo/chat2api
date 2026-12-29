@@ -4,6 +4,7 @@ import (
 	"chat2api/app/conf"
 	"chat2api/app/env"
 	_ "chat2api/app/platform/chatgpt"
+	"chat2api/app/pluginhost"
 	"chat2api/app/router"
 	"chat2api/app/service"
 	"chat2api/app/store"
@@ -12,6 +13,7 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -109,12 +111,33 @@ func initManagementStore(ctx context.Context) func(context.Context) {
 	})
 	// 首次启动：从旧 YAML 配置导入账号与本地 key，同步账号池
 	st.SyncFromLegacyIfEmpty()
+
+	// 初始化外部平台插件宿主（自动拉起已启用的持久化插件子进程或远程适配器）
+	hostVer := resolveHostVersion()
+	_, cleanupPlugins, pErr := pluginhost.Init(ctx, st, hostVer)
+	if pErr != nil {
+		logx.WithContext(ctx).Warnf("init plugin host failed: %v", pErr)
+		cleanupPlugins = func(context.Context) {}
+	}
+
 	// 渠道监控后台循环
 	monitorCtx, cancel := context.WithCancel(context.Background())
 	service.StartMonitorLoop(monitorCtx)
 	logx.WithContext(ctx).Infof("management store ready: path=%s stats=%+v", st.Path(), st.Stats())
 	return func(cleanupCtx context.Context) {
 		cancel()
+		cleanupPlugins(cleanupCtx)
 		_ = st.Close()
 	}
+}
+
+func resolveHostVersion() string {
+	for _, p := range []string{"version.txt", "/app/version.txt"} {
+		if b, err := os.ReadFile(p); err == nil {
+			if v := strings.TrimSpace(string(b)); v != "" {
+				return v
+			}
+		}
+	}
+	return "release-v1.0.8"
 }

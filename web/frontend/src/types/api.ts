@@ -46,6 +46,7 @@ export interface SystemSettings extends PublicSettings {
   turnstile_secret_key?: string
   turnstile_secret_configured?: boolean
   smtp_password_configured?: boolean
+  plugin_store_url?: string
 }
 
 export interface User {
@@ -101,6 +102,7 @@ export interface ProxyItem {
   port: number
   username?: string
   password?: string
+  has_password?: boolean
   url: string
   status: 'active' | 'inactive'
   last_check_at?: string | null
@@ -145,6 +147,7 @@ export interface Account {
   has_refresh_token?: boolean
   has_session_token?: boolean
   token_preview?: string
+  secret_extra_configured?: string[]
   created_at: string
   updated_at: string
 }
@@ -301,8 +304,10 @@ export interface AdminDashboardStats {
   total_groups: number
   total_accounts: number
   active_accounts: number
+  healthy_accounts: number
   error_accounts: number
   rate_limited_accounts: number
+  inactive_accounts: number
   total_proxies: number
   active_proxies: number
   total_api_keys: number
@@ -319,9 +324,12 @@ export interface AdminRealtimeStats {
   in_flight_requests: number
   pool_total: number
   pool_available: number
+  total_accounts: number
   active_accounts: number
+  healthy_accounts: number
   error_accounts: number
   rate_limited_accounts: number
+  inactive_accounts: number
   active_proxies: number
   today_requests: number
   today_tokens: number
@@ -329,13 +337,132 @@ export interface AdminRealtimeStats {
   timestamp: number
 }
 
-export interface PlatformDescriptor {
+export interface DashboardHealthBucket {
+  bucket_unix: number
+  success: number
+  errors_4xx: number
+  errors_5xx: number
+}
+
+export interface DashboardHealthSummary {
+  hours: number
+  total_success: number
+  total_4xx: number
+  total_5xx: number
+  success_rate: number
+  buckets: DashboardHealthBucket[]
+}
+
+export interface SchemaOption {
+  label: string
+  value: string
+}
+
+export interface SchemaField {
+  key: string
+  label: string
+  type: 'text' | 'password' | 'url' | 'number' | 'boolean' | 'select' | 'textarea' | string
+  required?: boolean
+  secret?: boolean
+  default?: unknown
+  placeholder?: string
+  description?: string
+  target?:
+    | 'access_token'
+    | 'refresh_token'
+    | 'session_token'
+    | 'base_url'
+    | 'email'
+    | 'account_id'
+    | 'team_user_id'
+    | 'extra'
+    | string
+  options?: SchemaOption[]
+}
+
+export interface PluginCapabilities {
+  responses: boolean
+  chat: boolean
+  streaming: boolean
+  tools: boolean
+  images: boolean
+  refresh: boolean
+  models: boolean
+}
+
+export interface PluginItem {
+  id: string
   kind: string
   display_name: string
+  version: string
+  description: string
+  author?: string
+  homepage?: string
+  repository?: string
+  license?: string
+  runtime: 'builtin' | 'process' | 'remote' | string
+  source: 'builtin' | 'upload' | 'url' | 'store' | 'remote' | string
+  endpoint_url?: string
+  has_auth_token?: boolean
+  built_in: boolean
+  enabled: boolean
+  status: 'active' | 'disabled' | 'error' | string
+  last_error?: string
+  pid?: number
+  uptime_sec?: number
+  bound_groups: number
+  bound_accounts: number
+  capabilities: PluginCapabilities
+  config_schema?: SchemaField[]
+  credential_schema?: SchemaField[]
+  config?: Record<string, unknown>
+  secret_fields_configured?: string[]
+  installed_at?: string
+  updated_at?: string
+}
+
+export interface StorePluginItem {
+  id: string
+  name: string
+  version: string
+  description: string
+  author?: string
+  repository?: string
+  homepage?: string
+  license?: string
+  tags: string[]
+  installed: boolean
+  installed_version?: string
+  has_update: boolean
+  asset_available: boolean
+}
+
+export interface PluginStoreResponse {
+  store_url: string
+  items: StorePluginItem[]
+}
+
+export interface PluginLogsResponse {
+  id: string
+  lines: string[]
+}
+
+export interface PlatformDescriptor {
+  id?: string
+  kind: string
+  display_name: string
+  version?: string
+  author?: string
+  homepage?: string
+  repository?: string
+  runtime?: 'builtin' | 'process' | 'remote' | string
   enabled: boolean
   built_in: boolean
-  status: 'active' | 'planned'
+  status: 'active' | 'disabled' | 'error' | 'planned' | string
   description: string
+  capabilities?: PluginCapabilities
+  config_schema?: SchemaField[]
+  credential_schema?: SchemaField[]
 }
 
 export interface MonitorItem {

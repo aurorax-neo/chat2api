@@ -1,6 +1,7 @@
 package service
 
 import (
+	"chat2api/app/common"
 	"chat2api/app/middleware"
 	"chat2api/app/store"
 	"errors"
@@ -34,6 +35,10 @@ func RespPaginated[T any](c *gin.Context, res store.PageResult[T]) {
 }
 
 func RespError(c *gin.Context, status int, msg string) {
+	if c != nil && c.GetBool(common.BodyTooLargeContextKey) && status == http.StatusBadRequest {
+		status = http.StatusRequestEntityTooLarge
+		msg = "request body too large"
+	}
 	c.AbortWithStatusJSON(status, gin.H{
 		"code":    status,
 		"message": msg,

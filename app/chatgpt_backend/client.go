@@ -31,12 +31,15 @@ type Client struct {
 	AccAuth        string
 	BaseURL        string
 	ChatURL        string
+	ProxyURL       string
 	UserAgent      string
 	SessionID      string
 	DeviceID       string
 	ConversationID string
 	TeamUserID     string
 	PUID           string
+	SessionToken   string
+	Locale         string
 	Cookies        tls_client_httpi.Cookies
 	Pow            Resources
 	StartTime      time.Time
@@ -94,7 +97,7 @@ func NewWithContext(ctx context.Context, token string, retry int) (*Client, erro
 	if accessToken, ok := appConf.DirectAccessToken(localToken); ok {
 		return newClient("Bearer "+accessToken, "")
 	}
-	if strings.HasPrefix(token, "Bearer eyJhbGciOiJSUzI1NiI") {
+	if appConf.EffectiveAllowDirectJWT() && strings.HasPrefix(token, "Bearer eyJhbGciOiJSUzI1NiI") {
 		return newClient(token, "")
 	}
 	if !token_pool.GetAccessTokenPool().IsEmpty() {
@@ -102,30 +105,40 @@ func NewWithContext(ctx context.Context, token string, retry int) (*Client, erro
 		if err != nil {
 			return nil, err
 		}
-		client, err := newClient(accessToken.Token, accessToken.Proxy)
+		handedOff := false
+		defer func() {
+			if !handedOff && release != nil {
+				release()
+			}
+		}()
+		client, err := newClientWithMeta(accessToken.Token, accessToken.Proxy, accessToken)
+		markedAccountError := false
 		if err != nil && isTokenAuthError(err) {
-			// access_token 可能被上游提前失效：强制用 refresh_token 续期后重试一次。
+			// access_token 可能被上游提前失效：强制用 refresh_token/session_token 续期后重试一次。
 			if refreshed, refreshErr := refreshPoolToken(accessToken); refreshErr == nil && refreshed != nil && refreshed.Token != accessToken.Token {
-				client, err = newClient(refreshed.Token, refreshed.Proxy)
-				if client != nil {
-					applyAccountMeta(client, refreshed)
-				}
-			} else if refreshErr != nil && accessToken.StoreAccountID > 0 {
+				accessToken = refreshed
+				client, err = newClientWithMeta(refreshed.Token, refreshed.Proxy, refreshed)
+			} else if refreshErr != nil && accessToken.StoreAccountID > 0 && IsTerminalRefreshError(refreshErr) {
 				if st := store.Get(); st != nil {
 					st.SetAccountError(accessToken.StoreAccountID, refreshErr.Error())
 				}
+				markedAccountError = true
 			}
 		}
 		if client == nil {
-			if release != nil {
-				release()
-			}
-			if retry > 0 {
+			// 账号已被标记失效时不再递归重试：否则下一次会因账号池为空返回
+			// "access token pool is empty"，掩盖真实的 401 token_revoked 错误。
+			if retry > 0 && !markedAccountError {
+				if release != nil {
+					release()
+					handedOff = true
+				}
 				return NewWithContext(ctx, token, retry-1)
 			}
 			return nil, err
 		}
 		client.releaseFn = release
+		handedOff = true
 		client.StoreAccountID = accessToken.StoreAccountID
 		applyAccountMeta(client, accessToken)
 		return client, err
@@ -141,6 +154,10 @@ func NewWithContext(ctx context.Context, token string, retry int) (*Client, erro
 }
 
 func newClient(token string, accountProxy string) (*Client, error) {
+	return newClientWithMeta(token, accountProxy, nil)
+}
+
+func newClientWithMeta(token string, accountProxy string, explicitMeta *token_pool.AccessToken) (*Client, error) {
 	// 保证 browserfp 全局 profile 已初始化，后续 proof/SO/header 共用。
 	_ = browserfp.Get()
 
@@ -183,11 +200,16 @@ func newClient(token string, accountProxy string) (*Client, error) {
 		if err := c.HTTP.SetProxy(proxy); err != nil {
 			return nil, err
 		}
+		c.ProxyURL = proxy
 	}
-	// 若 token 来自账号池，自动回填 puid / team account id。
-	if meta := token_pool.GetAccessTokenPool().FindByToken(c.AccAuth); meta != nil {
+	// 优先应用当前调度选中的精确账号元数据（避免同一 OAuth Token 下 Personal 与 Team 工作区在 FindByToken 中碰撞）。
+	if explicitMeta != nil {
+		applyAccountMeta(c, explicitMeta)
+	} else if meta := token_pool.GetAccessTokenPool().FindByToken(c.AccAuth); meta != nil {
 		applyAccountMeta(c, meta)
 	}
+	// 同一账号+设备+代理在同源域名内跨请求共享上游 Set-Cookie（阻止向第三方 Blob 跨域外发 Cookie 或跨代理重放 __cf_bm）。
+	c.HTTP = trackHTTPClientForOrigin(c.HTTP, cookieBucketKey(c.StoreAccountID, c.DeviceID, c.ProxyURL), c.BaseURL)
 	c.loadPowResources()
 	if err := c.loadRequirements(); err != nil {
 		return nil, err
@@ -199,6 +221,9 @@ func applyAccountMeta(c *Client, meta *token_pool.AccessToken) {
 	if c == nil || meta == nil {
 		return
 	}
+	if meta.StoreAccountID > 0 && c.StoreAccountID == 0 {
+		c.StoreAccountID = meta.StoreAccountID
+	}
 	if dev := strings.TrimSpace(meta.DeviceID); dev != "" {
 		c.DeviceID = dev
 	}
@@ -208,18 +233,29 @@ func applyAccountMeta(c *Client, meta *token_pool.AccessToken) {
 	if team := strings.TrimSpace(meta.TeamUserID); team != "" {
 		c.TeamUserID = team
 	}
-	if proxy := strings.TrimSpace(meta.Proxy); proxy != "" && c.HTTP != nil {
-		// proxy 已在 newClient 阶段设置；这里仅兜底空值场景。
-		_ = proxy
+	if sess := strings.TrimSpace(meta.SessionToken); sess != "" {
+		c.SessionToken = sess
+	}
+	if loc := strings.TrimSpace(meta.Locale); loc != "" {
+		c.Locale = loc
+	}
+	if proxy := strings.TrimSpace(meta.Proxy); proxy != "" && c.ProxyURL == "" && c.HTTP != nil {
+		if err := c.HTTP.SetProxy(proxy); err == nil {
+			c.ProxyURL = proxy
+		}
 	}
 }
 
 // Headers 对齐 aurora headerbuilder 基础浏览器头 + 鉴权/cookie。
 func (c *Client) Headers(url string) (tls_client_httpi.Headers, tls_client_httpi.Cookies) {
+	locale := strings.TrimSpace(c.Locale)
+	if locale == "" {
+		locale = "zh-CN"
+	}
 	headers := tls_client_httpi.Headers{}
 	headers.Set("accept", "*/*")
-	headers.Set("accept-language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
-	headers.Set("oai-language", "zh-CN")
+	headers.Set("accept-language", acceptLanguageForLocale(locale))
+	headers.Set("oai-language", locale)
 	headers.Set("origin", c.BaseURL)
 	if c.ConversationID != "" {
 		headers.Set("referer", c.BaseURL+"/c/"+c.ConversationID)
@@ -236,10 +272,8 @@ func (c *Client) Headers(url string) (tls_client_httpi.Headers, tls_client_httpi
 	headers.Set("user-agent", c.UserAgent)
 	headers.Set("oai-device-id", c.DeviceID)
 	headers.Set("oai-did", c.DeviceID)
-	headers.Set("oai-session-id", c.SessionID)
-	// 对齐 2026-12 Codex WebView 前端抓包: 不再发送 oai-client-build-number，
-	// oai-client-version 为前端版本号（不是 data-build），并带 Codex WebView 标记与遥测会话。
-	headers.Set("oai-client-version", browserfp.AppVersion)
+	// 对齐 2026-12 chatgpt.com 线上前端（WIRE-2026-12 + bundle X3q9）：
+	// 不再发送 oai-client-build-number / oai-client-version / oai-session-id。
 	headers.Set("originator", "Codex Browser")
 	headers.Set("x-openai-web-frontend", "codex_webview")
 	headers.Set("x-openai-codex-window-type", "browser")
@@ -261,7 +295,49 @@ func (c *Client) Headers(url string) (tls_client_httpi.Headers, tls_client_httpi
 	if strings.TrimSpace(c.PUID) != "" {
 		cookies = cookies.Append(&http.Cookie{Name: "_puid", Value: strings.TrimSpace(c.PUID)})
 	}
+	// 浏览器同源请求始终携带 NextAuth 会话 cookie；session 导入的账号补上，
+	// 使 Bearer access_token 与浏览器会话 cookie 同时出现，避免被识别为盗用 token。
+	if strings.TrimSpace(c.SessionToken) != "" {
+		cookies = append(cookies, sessionCookies(c.SessionToken)...)
+	}
 	return headers, cookies
+}
+
+const sessionCookieName = "__Secure-next-auth.session-token"
+
+// sessionCookies 把 session token 转成浏览器形态的 cookie。
+// 浏览器对超过 ~4KB 的 cookie 会拆成 .0/.1 分片；这里同样按 4000 字节分片，
+// 与线上导出的分片 Set-Cookie 保持一致。
+func sessionCookies(sessionToken string) tls_client_httpi.Cookies {
+	sess := strings.TrimSpace(sessionToken)
+	if sess == "" {
+		return nil
+	}
+	const chunkSize = 4000
+	if len(sess) <= chunkSize {
+		return tls_client_httpi.Cookies{{Name: sessionCookieName, Value: sess}}
+	}
+	out := make(tls_client_httpi.Cookies, 0, (len(sess)+chunkSize-1)/chunkSize)
+	for i, off := 0, 0; off < len(sess); i, off = i+1, off+chunkSize {
+		end := off + chunkSize
+		if end > len(sess) {
+			end = len(sess)
+		}
+		out = append(out, &http.Cookie{Name: fmt.Sprintf("%s.%d", sessionCookieName, i), Value: sess[off:end]})
+	}
+	return out
+}
+
+// acceptLanguageForLocale 生成与浏览器设置一致 Accept-Language 头。
+func acceptLanguageForLocale(locale string) string {
+	switch strings.ToLower(strings.TrimSpace(locale)) {
+	case "", "zh-cn", "zh":
+		return "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7"
+	case "en-us", "en":
+		return "en-US,en;q=0.9"
+	default:
+		return locale + ",en;q=0.9"
+	}
 }
 
 func (c *Client) IsAuthenticated() bool {
@@ -300,14 +376,71 @@ func (c *Client) NoteConversation(conversationID string) {
 	}
 }
 
+// resolveScriptSource 把首页 HTML 里的相对 script src 解析为绝对 URL（对齐浏览器 .src 属性语义）。
+func resolveScriptSource(baseURL, src string) string {
+	src = strings.TrimSpace(src)
+	if src == "" || strings.HasPrefix(src, "data:") || strings.HasPrefix(src, "javascript:") {
+		return ""
+	}
+	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+		return src
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasPrefix(src, "//") {
+		return "https:" + src
+	}
+	if strings.HasPrefix(src, "/") {
+		return base + src
+	}
+	return base + "/" + src
+}
+
+var (
+	powResourcesMu      sync.Mutex
+	powResourcesCache   Resources
+	powResourcesFetched time.Time
+)
+
+const powResourcesCacheTTL = 10 * time.Minute
+
+// loadPowResources 获取 data-build / script 资源。
+// 优先使用内存缓存（10 分钟），缓存失效时以真实浏览器导航请求（无 Origin / Authorization，
+// 只有 cookie 和导航 sec-fetch-* 头）GET 首页解析，避免裸 GET 触发会话风控。
 func (c *Client) loadPowResources() {
-	headers, cookies := c.Headers(c.BaseURL + "/")
+	powResourcesMu.Lock()
+	if strings.TrimSpace(powResourcesCache.DataBuild) != "" && time.Since(powResourcesFetched) < powResourcesCacheTTL {
+		cached := powResourcesCache
+		powResourcesMu.Unlock()
+		c.Pow = cached
+		return
+	}
+	powResourcesMu.Unlock()
+
+	// 浏览器地址栏导航：不带 Origin / Authorization / API 专用标记头。
+	headers := tls_client_httpi.Headers{}
 	headers.Set("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+	headers.Set("accept-language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+	headers.Set("sec-ch-ua", `"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158"`)
+	headers.Set("sec-ch-ua-mobile", "?0")
+	headers.Set("sec-ch-ua-platform", `"Windows"`)
 	headers.Set("sec-fetch-dest", "document")
 	headers.Set("sec-fetch-mode", "navigate")
 	headers.Set("sec-fetch-site", "none")
 	headers.Set("sec-fetch-user", "?1")
 	headers.Set("upgrade-insecure-requests", "1")
+	headers.Set("user-agent", c.UserAgent)
+
+	var cookies tls_client_httpi.Cookies
+	if c.DeviceID != "" {
+		cookies = cookies.Append(&http.Cookie{Name: "oai-did", Value: c.DeviceID})
+	}
+	if strings.TrimSpace(c.PUID) != "" {
+		cookies = cookies.Append(&http.Cookie{Name: "_puid", Value: strings.TrimSpace(c.PUID)})
+	}
+	if strings.TrimSpace(c.SessionToken) != "" {
+		cookies = append(cookies, sessionCookies(c.SessionToken)...)
+	}
+
 	response, err := c.HTTP.Request(tls_client_httpi.GET, c.BaseURL+"/", headers, cookies, nil)
 	if err != nil || response == nil {
 		c.Pow = Resources{DataBuild: browserfp.DefaultBuildID}
@@ -316,12 +449,27 @@ func (c *Client) loadPowResources() {
 	defer response.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024))
 	parsed := ParseResources(string(body))
-	c.Pow = Resources{
-		ScriptSources: absoluteScriptSources(parsed.ScriptSources),
+	// 浏览器 document.scripts[].src 是解析后的绝对 URL；把首页相对路径补齐成绝对地址。
+	resolved := make([]string, 0, len(parsed.ScriptSources))
+	for _, src := range parsed.ScriptSources {
+		src = resolveScriptSource(c.BaseURL, src)
+		if src != "" {
+			resolved = append(resolved, src)
+		}
+	}
+	next := Resources{
+		ScriptSources: absoluteScriptSources(resolved),
 		DataBuild:     parsed.DataBuild,
 	}
-	if c.Pow.DataBuild == "" {
-		c.Pow.DataBuild = browserfp.DefaultBuildID
+	if next.DataBuild == "" {
+		next.DataBuild = browserfp.DefaultBuildID
+	}
+	c.Pow = next
+	if parsed.DataBuild != "" {
+		powResourcesMu.Lock()
+		powResourcesCache = next
+		powResourcesFetched = time.Now()
+		powResourcesMu.Unlock()
 	}
 }
 
@@ -359,19 +507,33 @@ func (c *Client) loadRequirements() error {
 	}
 
 	// so 段：prepare 后异步跑 collector，业务发请求前 Snapshot + BuildToken。
-	if prepare.So.Required && prepare.So.CollectorDX != "" && prepare.So.SnapshotDX != "" && prepare.Token != "" {
+	// 账号登录态的 prepare 响应 token 为空（只有 prepare_token），此时须用
+	// prepare_token 作为 so token 的 c 字段，否则 so token 会缺失被风控识别为自动化。
+	soChatToken := strings.TrimSpace(prepare.Token)
+	if soChatToken == "" {
+		soChatToken = strings.TrimSpace(prepare.PrepareToken)
+	}
+	if prepare.So.Required && prepare.So.CollectorDX != "" && prepare.So.SnapshotDX != "" && soChatToken != "" {
 		c.soSession = so.NewSession(requirementsToken, prepare.So.CollectorDX)
 		c.soSnapshotDX = prepare.So.SnapshotDX
-		c.soChatToken = prepare.Token
+		c.soChatToken = soChatToken
 		c.soFlow = c.resolveSOFlow()
 		c.soSession.Start()
 	}
 
 	finalize, err := c.sentinelFinalize(prepare.PrepareToken, proofToken, turnstileToken)
 	if err != nil {
+		if c.soSession != nil {
+			c.soSession.Cancel()
+			c.soSession = nil
+		}
 		return err
 	}
 	if finalize.Token == "" {
+		if c.soSession != nil {
+			c.soSession.Cancel()
+			c.soSession = nil
+		}
 		return fmt.Errorf("missing finalized sentinel token")
 	}
 	c.Auth.Token = finalize.Token
@@ -380,11 +542,8 @@ func (c *Client) loadRequirements() error {
 	c.Auth.TurnstileToken = turnstileToken
 	c.Auth.So = prepare.So
 
-	// /sentinel/req：best-effort，失败不阻断主链路。
-	if reqToken, flow, reqErr := c.sentinelReq(); reqErr == nil {
-		c.Auth.SentinelReqToken = reqToken
-		c.Auth.SentinelReqFlow = flow
-	}
+	// 2026-12 浏览器前端不再调用 /sentinel/req（bundle 中不存在该路径，
+	// WIRE-2026-12 也未记录），保留函数仅供历史兼容，不再在请求链路中调用。
 	return nil
 }
 
@@ -405,15 +564,12 @@ func (c *Client) soDeviceID() string {
 	if c == nil {
 		return ""
 	}
-	auth := strings.TrimSpace(c.AccAuth)
-	if auth == "" {
-		// noauth 对齐 aurora: 用 device/token uuid
-		return strings.TrimSpace(c.DeviceID)
-	}
-	return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	// 对齐 2026-12 浏览器：so token 的 id 字段是设备 ID（oai-did），
+	// 不是 access_token；旧版传 token 会导致 so 校验失败。
+	return strings.TrimSpace(c.DeviceID)
 }
 
-// EnsureSOToken 懒求值 openai-sentinel-so-token。
+// EnsureSOToken 懒求值 openai-sentinel-so-token（全程在 sync.Once 内初始化，避免与后台 SentinelPing 竞态）。
 func (c *Client) EnsureSOToken() string {
 	if c == nil {
 		return ""
@@ -428,18 +584,16 @@ func (c *Client) EnsureSOToken() string {
 			return
 		}
 		c.soResult = soResult
+		tok, err := so.BuildToken(c.soResult, c.soChatToken, c.soDeviceID(), c.soFlow)
+		if err != nil {
+			c.soErr = err
+			return
+		}
+		c.SOToken = tok
 	})
 	if c.soErr != nil {
 		return ""
 	}
-	if c.SOToken != "" {
-		return c.SOToken
-	}
-	tok, err := so.BuildToken(c.soResult, c.soChatToken, c.soDeviceID(), c.soFlow)
-	if err != nil {
-		return ""
-	}
-	c.SOToken = tok
 	return c.SOToken
 }
 

@@ -1,15 +1,15 @@
-// Package platform 定义多平台适配层与注册表。
+// Package platform 定义多平台适配层与动态插件注册表。
 //
-// 当前仅内置并启用 chatgpt 平台，其余平台（openai / anthropic / gemini）
-// 保持预留禁用状态（Enabled=false, Status="planned"）。后续接入新平台只需：
-//  1. 在 app/translator/<platform>/responses 注册 FormatOpenAIResponse <-> Format<Platform> 转换器；
-//  2. 实现 Adapter 接口（统一消费标准 Responses API 请求、输出标准 Responses 事件/对象）；
-//  3. 调用 platform.RegisterAdapter(...) 注册启用。
+// 默认仅内置并启用 chatgpt 平台（BuiltIn=true）；外部平台通过 app/pluginhost
+// 安装外部插件包或接入远程插件服务后，调用 RegisterPlugin / UpdatePluginDescriptor /
+// UnregisterPlugin 在运行时动态注册，无需修改或重新编译宿主代码。
 package platform
 
 import (
 	"chat2api/app/types/responses"
+	"chat2api/pkg/pluginsdk"
 	"context"
+	"sort"
 	"strings"
 	"sync"
 
@@ -23,6 +23,19 @@ const (
 	OpenAI    Kind = "openai"
 	Anthropic Kind = "anthropic"
 	Gemini    Kind = "gemini"
+)
+
+// 复用零外部依赖的 pkg/pluginsdk 契约类型，保持现有调用方 100% 类型兼容。
+type (
+	PluginManifest = pluginsdk.Manifest
+	Capabilities   = pluginsdk.Capabilities
+	SchemaField    = pluginsdk.SchemaField
+	SchemaOption   = pluginsdk.SchemaOption
+	Credentials    = pluginsdk.Credentials
+	Model          = pluginsdk.Model
+	TestResult     = pluginsdk.TestResult
+	RefreshResult  = pluginsdk.RefreshResult
+	UpstreamError  = pluginsdk.UpstreamError
 )
 
 // ToolStreamMode 控制流式请求包含 tools 时的上游输出策略：
@@ -42,82 +55,70 @@ type ExecutionOptions struct {
 }
 
 type Descriptor struct {
-	Kind        Kind   `json:"kind"`
-	DisplayName string `json:"display_name"`
-	Enabled     bool   `json:"enabled"`
-	BuiltIn     bool   `json:"built_in"`
-	Status      string `json:"status"` // active | planned
-	Description string `json:"description"`
+	ID               string        `json:"id"`
+	Kind             Kind          `json:"kind"`
+	DisplayName      string        `json:"display_name"`
+	Version          string        `json:"version,omitempty"`
+	Author           string        `json:"author,omitempty"`
+	Homepage         string        `json:"homepage,omitempty"`
+	Repository       string        `json:"repository,omitempty"`
+	Runtime          string        `json:"runtime,omitempty"` // builtin | process | remote
+	Enabled          bool          `json:"enabled"`
+	BuiltIn          bool          `json:"built_in"`
+	Status           string        `json:"status"` // active | disabled | error
+	Description      string        `json:"description"`
+	Capabilities     Capabilities  `json:"capabilities"`
+	ConfigSchema     []SchemaField `json:"config_schema,omitempty"`
+	CredentialSchema []SchemaField `json:"credential_schema,omitempty"`
 }
 
-var baseDescriptors = []Descriptor{
-	{
+func builtinChatGPTDescriptor() Descriptor {
+	return Descriptor{
+		ID:          string(ChatGPT),
 		Kind:        ChatGPT,
 		DisplayName: "ChatGPT (Web)",
+		Version:     "builtin",
+		Author:      "chat2api",
+		Runtime:     "builtin",
 		Enabled:     true,
 		BuiltIn:     true,
 		Status:      "active",
-		Description: "ChatGPT Web / Codex 账号池（内置启用，统一经 CPA 转换层提供 /v1/responses 与 /v1/chat/completions）",
-	},
-	{
-		Kind:        OpenAI,
-		DisplayName: "OpenAI API",
-		Enabled:     false,
-		BuiltIn:     false,
-		Status:      "planned",
-		Description: "预留扩展口子：OpenAI 官方 / 兼容 API → 标准 Responses API（暂未启用）",
-	},
-	{
-		Kind:        Anthropic,
-		DisplayName: "Anthropic Claude",
-		Enabled:     false,
-		BuiltIn:     false,
-		Status:      "planned",
-		Description: "预留扩展口子：Claude Messages API → 标准 Responses API 转换适配器（暂未启用）",
-	},
-	{
-		Kind:        Gemini,
-		DisplayName: "Google Gemini",
-		Enabled:     false,
-		BuiltIn:     false,
-		Status:      "planned",
-		Description: "预留扩展口子：Gemini generateContent → 标准 Responses API 转换适配器（暂未启用）",
-	},
+		Description: "ChatGPT Web / Codex 内置账号池（支持 Session / OAuth 自动续期、生图与 CPA 协议转换）",
+		Capabilities: Capabilities{
+			Responses: true,
+			Chat:      true,
+			Streaming: true,
+			Tools:     true,
+			Images:    true,
+			Refresh:   true,
+			Models:    true,
+		},
+	}
 }
 
-// Credentials 是单个上游账号的平台无关凭证。
-type Credentials struct {
-	AccountID         int64             `json:"account_id,omitempty"`
-	Name              string            `json:"name,omitempty"`
-	Platform          string            `json:"platform,omitempty"`
-	AccessToken       string            `json:"access_token,omitempty"`
-	RefreshToken      string            `json:"refresh_token,omitempty"`
-	IDToken           string            `json:"id_token,omitempty"`
-	UpstreamAccountID string            `json:"upstream_account_id,omitempty"`
-	TeamUserID        string            `json:"team_user_id,omitempty"`
-	PUID              string            `json:"puid,omitempty"`
-	ProxyURL          string            `json:"proxy_url,omitempty"`
-	BaseURL           string            `json:"base_url,omitempty"`
-	Extra             map[string]string `json:"extra,omitempty"`
-}
-
-type Model struct {
-	ID                string `json:"id"`
-	DisplayName       string `json:"display_name,omitempty"`
-	ContextWindow     int    `json:"context_window,omitempty"`
-	SupportsReasoning bool   `json:"supports_reasoning,omitempty"`
-}
-
-// Adapter 是平台接入契约：统一消费标准 Responses API 原始 JSON，输出标准 Responses 事件/响应。
+// Adapter 是平台接入核心契约：统一消费标准 Responses API 原始 JSON，输出标准 Responses 事件/响应。
 type Adapter interface {
 	Kind() Kind
 	ExecuteResponses(ctx context.Context, rawResponsesReq []byte, opts ExecutionOptions, emit func(responses.Event) error) (*responses.Response, error)
 	Models(ctx context.Context, creds *Credentials) ([]Model, error)
 }
 
+// AccountTester 是可选账号测活契约。
+type AccountTester interface {
+	TestAccount(ctx context.Context, creds *Credentials) (TestResult, error)
+}
+
+// AccountRefresher 是可选账号续期契约。
+type AccountRefresher interface {
+	RefreshAccount(ctx context.Context, creds *Credentials) (*RefreshResult, error)
+}
+
 var (
-	regMu    sync.RWMutex
-	adapters = map[Kind]Adapter{}
+	regMu       sync.RWMutex
+	adapters    = map[Kind]Adapter{}
+	descriptors = map[Kind]Descriptor{
+		ChatGPT: builtinChatGPTDescriptor(),
+	}
 )
 
 func RegisterAdapter(a Adapter) {
@@ -126,13 +127,86 @@ func RegisterAdapter(a Adapter) {
 	if a == nil {
 		return
 	}
-	adapters[a.Kind()] = a
+	kind := a.Kind()
+	adapters[kind] = a
+	if d, ok := descriptors[kind]; ok {
+		d.Enabled = true
+		d.Status = "active"
+		descriptors[kind] = d
+	} else {
+		descriptors[kind] = Descriptor{
+			ID:          string(kind),
+			Kind:        kind,
+			DisplayName: string(kind),
+			Runtime:     "process",
+			Enabled:     true,
+			Status:      "active",
+		}
+	}
+}
+
+func RegisterPlugin(desc Descriptor, a Adapter) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	kind := NormalizeKind(string(desc.Kind))
+	if kind == ChatGPT && desc.ID != string(ChatGPT) {
+		return
+	}
+	desc.Kind = kind
+	if desc.ID == "" {
+		desc.ID = string(kind)
+	}
+	if a != nil {
+		adapters[kind] = a
+		desc.Enabled = true
+		if desc.Status == "" {
+			desc.Status = "active"
+		}
+	} else {
+		delete(adapters, kind)
+		desc.Enabled = false
+		if desc.Status == "" || desc.Status == "active" {
+			desc.Status = "disabled"
+		}
+	}
+	descriptors[kind] = desc
+}
+
+func UpdatePluginDescriptor(desc Descriptor) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	kind := NormalizeKind(string(desc.Kind))
+	desc.Kind = kind
+	if desc.ID == "" {
+		desc.ID = string(kind)
+	}
+	if !desc.Enabled {
+		delete(adapters, kind)
+	}
+	descriptors[kind] = desc
 }
 
 func UnregisterAdapter(kind Kind) {
 	regMu.Lock()
 	defer regMu.Unlock()
 	delete(adapters, kind)
+	if d, ok := descriptors[kind]; ok && !d.BuiltIn {
+		d.Enabled = false
+		if d.Status == "active" {
+			d.Status = "disabled"
+		}
+		descriptors[kind] = d
+	}
+}
+
+func UnregisterPlugin(kind Kind) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	if kind == ChatGPT {
+		return
+	}
+	delete(adapters, kind)
+	delete(descriptors, kind)
 }
 
 func GetAdapter(kind Kind) Adapter {
@@ -141,46 +215,83 @@ func GetAdapter(kind Kind) Adapter {
 	return adapters[kind]
 }
 
+func GetDescriptor(kind Kind) (Descriptor, bool) {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	d, ok := descriptors[kind]
+	if !ok {
+		return Descriptor{}, false
+	}
+	if adapters[kind] != nil {
+		d.Enabled = true
+		if d.Status == "" || d.Status == "disabled" {
+			d.Status = "active"
+		}
+	}
+	return d, true
+}
+
 func IsEnabled(kind Kind) bool {
 	regMu.RLock()
 	defer regMu.RUnlock()
 	return adapters[kind] != nil
 }
 
-func RegisteredAdapters() []Kind {
+func EnabledKinds() []Kind {
 	regMu.RLock()
 	defer regMu.RUnlock()
 	out := make([]Kind, 0, len(adapters))
 	for k := range adapters {
 		out = append(out, k)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i] == ChatGPT {
+			return true
+		}
+		if out[j] == ChatGPT {
+			return false
+		}
+		return out[i] < out[j]
+	})
 	return out
+}
+
+func RegisteredAdapters() []Kind {
+	return EnabledKinds()
 }
 
 func Descriptors() []Descriptor {
 	regMu.RLock()
 	defer regMu.RUnlock()
-	out := make([]Descriptor, len(baseDescriptors))
-	for i, d := range baseDescriptors {
-		if adapters[d.Kind] != nil {
+	out := make([]Descriptor, 0, len(descriptors))
+	for k, d := range descriptors {
+		if adapters[k] != nil {
 			d.Enabled = true
-			d.Status = "active"
+			if d.Status == "" || d.Status == "disabled" {
+				d.Status = "active"
+			}
 		} else {
 			d.Enabled = false
-			d.Status = "planned"
+			if d.Status == "" || d.Status == "active" {
+				d.Status = "disabled"
+			}
 		}
-		out[i] = d
+		out = append(out, d)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].BuiltIn != out[j].BuiltIn {
+			return out[i].BuiltIn
+		}
+		return out[i].Kind < out[j].Kind
+	})
 	return out
 }
 
 func IsKnown(kind Kind) bool {
-	for _, d := range baseDescriptors {
-		if d.Kind == kind {
-			return true
-		}
-	}
-	return false
+	regMu.RLock()
+	defer regMu.RUnlock()
+	_, ok := descriptors[kind]
+	return ok
 }
 
 func NormalizeKind(kind string) Kind {

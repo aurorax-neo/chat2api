@@ -1,0 +1,414 @@
+/* Chat2API Beautiful Studio + 7 Preset Themes (aligned with codex2api)
+ * Single source of truth for semantic colors, radii, elevations, and dark-mode optical weight.
+ */
+
+:root {
+  --bui-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --bui-ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
+  --bui-ease-sidebar: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --radius-nav: 8px;
+
+  /* Default: Beautiful Studio — Light (OKLCH) */
+  color-scheme: light;
+  --color-background: oklch(0.966 0.002 252);
+  --color-foreground: oklch(0.247 0.006 258.361);
+  --color-card: oklch(1 0 0);
+  --color-card-foreground: oklch(0.247 0.006 258.361);
+  --color-popover: oklch(1 0 0);
+  --color-popover-foreground: oklch(0.247 0.006 258.361);
+  --color-primary: oklch(0.535 0.205 254.947);
+  --color-primary-foreground: oklch(0.99 0 0);
+  --color-secondary: oklch(0.942 0.003 252);
+  --color-secondary-foreground: oklch(0.28 0.006 258);
+  --color-muted: oklch(0.946 0.003 252);
+  --color-muted-foreground: oklch(0.475 0.012 264.477);
+  --color-accent: oklch(0.942 0.016 254);
+  --color-accent-foreground: oklch(0.247 0.006 258.361);
+  --color-destructive: oklch(0.577 0.215 27.325);
+  --color-destructive-foreground: oklch(0.99 0 0);
+  --color-border: oklch(0.892 0.004 258);
+  --color-input: oklch(0.885 0.004 258);
+  --color-ring: oklch(0.585 0.205 254.947);
+  --color-sidebar: oklch(0.988 0.002 252);
+
+  --color-success: oklch(0.555 0.145 154);
+  --color-warning: oklch(0.64 0.165 72);
+  --color-info: oklch(0.56 0.16 240);
+
+  --bui-shadow-card:
+    0 0 0 1px color-mix(in oklab, var(--color-foreground) 5%, transparent),
+    0 1px 2px color-mix(in oklab, var(--color-foreground) 4%, transparent),
+    0 4px 12px color-mix(in oklab, var(--color-foreground) 3%, transparent);
+  --bui-shadow-raised:
+    0 0 0 1px color-mix(in oklab, var(--color-foreground) 7%, transparent),
+    0 4px 12px color-mix(in oklab, var(--color-foreground) 6%, transparent),
+    0 14px 28px color-mix(in oklab, var(--color-foreground) 4%, transparent);
+  --bui-shadow-overlay:
+    0 0 0 1px color-mix(in oklab, var(--color-foreground) 8%, transparent),
+    0 8px 24px color-mix(in oklab, var(--color-foreground) 10%, transparent),
+    0 24px 56px color-mix(in oklab, var(--color-foreground) 8%, transparent);
+}
+
+:root.dark {
+  color-scheme: dark;
+  --color-background: oklch(0.195 0.004 264.5);
+  --color-foreground: oklch(0.964 0.002 247.839);
+  --color-card: oklch(0.238 0.005 268);
+  --color-card-foreground: oklch(0.964 0.002 247.839);
+  --color-popover: oklch(0.252 0.006 268);
+  --color-popover-foreground: oklch(0.964 0.002 247.839);
+  --color-primary: oklch(0.68 0.173 253.301);
+  --color-primary-foreground: oklch(0.16 0.01 260);
+  --color-secondary: oklch(0.285 0.006 266);
+  --color-secondary-foreground: oklch(0.9 0.004 250);
+  --color-muted: oklch(0.275 0.006 266);
+  --color-muted-foreground: oklch(0.715 0.008 260.731);
+  --color-accent: oklch(0.305 0.02 258);
+  --color-accent-foreground: oklch(0.964 0.002 247.839);
+  --color-destructive: oklch(0.64 0.2 25);
+  --color-destructive-foreground: oklch(0.98 0 0);
+  --color-border: oklch(1 0 0 / 0.11);
+  --color-input: oklch(1 0 0 / 0.14);
+  --color-ring: oklch(0.68 0.173 253.301);
+  --color-sidebar: oklch(0.175 0.004 264);
+
+  --color-success: oklch(0.69 0.14 156);
+  --color-warning: oklch(0.76 0.14 78);
+  --color-info: oklch(0.72 0.14 242);
+
+  --bui-shadow-card:
+    0 0 0 1px oklch(1 0 0 / 0.08),
+    inset 0 1px 0 oklch(1 0 0 / 0.05),
+    0 4px 16px oklch(0 0 0 / 0.28);
+  --bui-shadow-raised:
+    0 0 0 1px oklch(1 0 0 / 0.11),
+    inset 0 1px 0 oklch(1 0 0 / 0.07),
+    0 10px 28px oklch(0 0 0 / 0.38);
+  --bui-shadow-overlay:
+    0 0 0 1px oklch(1 0 0 / 0.13),
+    inset 0 1px 0 oklch(1 0 0 / 0.08),
+    0 18px 48px oklch(0 0 0 / 0.56);
+}
+
+/* Dark-mode optical weight drop (~40 units to prevent halation on dark surfaces) */
+.dark body {
+  font-weight: 380;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 1. Beautiful Studio (explicit class mirrors :root) */
+:root.theme-studio {
+  --radius-card: 12px;
+  --radius-control: 8px;
+}
+
+/* 2. GitHub Developer */
+:root.theme-github {
+  --radius-card: 10px;
+  --radius-control: 6px;
+  --color-background: #f6f8fa;
+  --color-foreground: #1f2328;
+  --color-card: #ffffff;
+  --color-card-foreground: #1f2328;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1f2328;
+  --color-primary: #1f883d;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #eaeef2;
+  --color-secondary-foreground: #1f2328;
+  --color-muted: #eaeef2;
+  --color-muted-foreground: #59636e;
+  --color-accent: #ddf4ff;
+  --color-accent-foreground: #1f2328;
+  --color-border: #d0d7de;
+  --color-input: #d0d7de;
+  --color-ring: #1f883d;
+  --color-sidebar: #f6f8fa;
+}
+:root.dark.theme-github {
+  --color-background: #0d1117;
+  --color-foreground: #e6edf3;
+  --color-card: #161b22;
+  --color-card-foreground: #e6edf3;
+  --color-popover: #161b22;
+  --color-popover-foreground: #e6edf3;
+  --color-primary: #3fb950;
+  --color-primary-foreground: #0d1117;
+  --color-secondary: #21262d;
+  --color-secondary-foreground: #e6edf3;
+  --color-muted: #21262d;
+  --color-muted-foreground: #9da7b3;
+  --color-accent: #183149;
+  --color-accent-foreground: #e6edf3;
+  --color-border: #30363d;
+  --color-input: #30363d;
+  --color-ring: #3fb950;
+  --color-sidebar: #0b0f15;
+}
+
+/* 3. Vercel Minimal */
+:root.theme-vercel {
+  --radius-card: 10px;
+  --radius-control: 6px;
+  --color-background: #fafafa;
+  --color-foreground: #171717;
+  --color-card: #ffffff;
+  --color-card-foreground: #171717;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #171717;
+  --color-primary: #171717;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #ededed;
+  --color-secondary-foreground: #171717;
+  --color-muted: #ededed;
+  --color-muted-foreground: #626262;
+  --color-accent: #eeeeee;
+  --color-accent-foreground: #171717;
+  --color-border: #dedede;
+  --color-input: #dedede;
+  --color-ring: #171717;
+  --color-sidebar: #ffffff;
+}
+:root.dark.theme-vercel {
+  --color-background: #000000;
+  --color-foreground: #ededed;
+  --color-card: #0a0a0a;
+  --color-card-foreground: #ededed;
+  --color-popover: #111111;
+  --color-popover-foreground: #ededed;
+  --color-primary: #ededed;
+  --color-primary-foreground: #0a0a0a;
+  --color-secondary: #1a1a1a;
+  --color-secondary-foreground: #ededed;
+  --color-muted: #1a1a1a;
+  --color-muted-foreground: #a8a8a8;
+  --color-accent: #222222;
+  --color-accent-foreground: #ededed;
+  --color-border: #2e2e2e;
+  --color-input: #303030;
+  --color-ring: #ededed;
+  --color-sidebar: #050505;
+}
+
+/* 4. Apple Silver */
+:root.theme-apple {
+  --radius-card: 14px;
+  --radius-control: 10px;
+  --color-background: #f5f5f7;
+  --color-foreground: #1d1d1f;
+  --color-card: #ffffff;
+  --color-card-foreground: #1d1d1f;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1d1d1f;
+  --color-primary: #0071e3;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #eaeaec;
+  --color-secondary-foreground: #1d1d1f;
+  --color-muted: #eaeaec;
+  --color-muted-foreground: #606065;
+  --color-accent: #e5f1ff;
+  --color-accent-foreground: #1d1d1f;
+  --color-border: #d8d8dd;
+  --color-input: #d8d8dd;
+  --color-ring: #0071e3;
+  --color-sidebar: #f7f7f9;
+}
+:root.dark.theme-apple {
+  --color-background: #0b0b0d;
+  --color-foreground: #f5f5f7;
+  --color-card: #1c1c1e;
+  --color-card-foreground: #f5f5f7;
+  --color-popover: #222224;
+  --color-popover-foreground: #f5f5f7;
+  --color-primary: #2997ff;
+  --color-primary-foreground: #04192d;
+  --color-secondary: #2b2b2d;
+  --color-secondary-foreground: #f5f5f7;
+  --color-muted: #2b2b2d;
+  --color-muted-foreground: #b0b0b5;
+  --color-accent: #102d4d;
+  --color-accent-foreground: #f5f5f7;
+  --color-border: #3a3a3c;
+  --color-input: #3a3a3c;
+  --color-ring: #2997ff;
+  --color-sidebar: #111113;
+}
+
+/* 5. Notion Paper */
+:root.theme-notion {
+  --radius-card: 10px;
+  --radius-control: 6px;
+  --color-background: #f9f8f6;
+  --color-foreground: #37352f;
+  --color-card: #ffffff;
+  --color-card-foreground: #37352f;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #37352f;
+  --color-primary: #37352f;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #f1f1ef;
+  --color-secondary-foreground: #37352f;
+  --color-muted: #f1f1ef;
+  --color-muted-foreground: #66645f;
+  --color-accent: #eeede9;
+  --color-accent-foreground: #37352f;
+  --color-border: #e3e2de;
+  --color-input: #e3e2de;
+  --color-ring: #37352f;
+  --color-sidebar: #f7f7f5;
+}
+:root.dark.theme-notion {
+  --color-background: #191919;
+  --color-foreground: #e3e2de;
+  --color-card: #212121;
+  --color-card-foreground: #e3e2de;
+  --color-popover: #252525;
+  --color-popover-foreground: #e3e2de;
+  --color-primary: #e3e2de;
+  --color-primary-foreground: #191919;
+  --color-secondary: #2c2c2c;
+  --color-secondary-foreground: #e3e2de;
+  --color-muted: #2c2c2c;
+  --color-muted-foreground: #adada9;
+  --color-accent: #343434;
+  --color-accent-foreground: #e3e2de;
+  --color-border: #3d3d3d;
+  --color-input: #3d3d3d;
+  --color-ring: #e3e2de;
+  --color-sidebar: #1f1f1f;
+}
+
+/* 6. Stripe Indigo */
+:root.theme-stripe {
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --color-background: #f6f9fc;
+  --color-foreground: #0a2540;
+  --color-card: #ffffff;
+  --color-card-foreground: #0a2540;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #0a2540;
+  --color-primary: #635bff;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #e9eef5;
+  --color-secondary-foreground: #0a2540;
+  --color-muted: #e9eef5;
+  --color-muted-foreground: #52657c;
+  --color-accent: #eae8ff;
+  --color-accent-foreground: #0a2540;
+  --color-border: #d7e0eb;
+  --color-input: #d7e0eb;
+  --color-ring: #635bff;
+  --color-sidebar: #f8fafd;
+}
+:root.dark.theme-stripe {
+  --color-background: #0a1020;
+  --color-foreground: #e4eafa;
+  --color-card: #141e32;
+  --color-card-foreground: #e4eafa;
+  --color-popover: #18233a;
+  --color-popover-foreground: #e4eafa;
+  --color-primary: #a59bff;
+  --color-primary-foreground: #13132b;
+  --color-secondary: #202c43;
+  --color-secondary-foreground: #e4eafa;
+  --color-muted: #202c43;
+  --color-muted-foreground: #a6b5cf;
+  --color-accent: #2c2854;
+  --color-accent-foreground: #e4eafa;
+  --color-border: #36445e;
+  --color-input: #36445e;
+  --color-ring: #a59bff;
+  --color-sidebar: #0e1628;
+}
+
+/* 7. ChatGPT Emerald */
+:root.theme-chatgpt {
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --color-background: #f8faf9;
+  --color-foreground: #171d1b;
+  --color-card: #ffffff;
+  --color-card-foreground: #171d1b;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #171d1b;
+  --color-primary: #0b8063;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #edf2f0;
+  --color-secondary-foreground: #171d1b;
+  --color-muted: #edf2f0;
+  --color-muted-foreground: #505c57;
+  --color-accent: #e1f5ee;
+  --color-accent-foreground: #0d5c48;
+  --color-border: #dce4e0;
+  --color-input: #dce4e0;
+  --color-ring: #0b8063;
+  --color-sidebar: #f3f7f5;
+}
+:root.dark.theme-chatgpt {
+  --color-background: #171717;
+  --color-foreground: #ececec;
+  --color-card: #212121;
+  --color-card-foreground: #ececec;
+  --color-popover: #262626;
+  --color-popover-foreground: #ececec;
+  --color-primary: #19c37d;
+  --color-primary-foreground: #062116;
+  --color-secondary: #2c2c2c;
+  --color-secondary-foreground: #ececec;
+  --color-muted: #2c2c2c;
+  --color-muted-foreground: #a3a3a3;
+  --color-accent: #133629;
+  --color-accent-foreground: #ececec;
+  --color-border: #383838;
+  --color-input: #383838;
+  --color-ring: #19c37d;
+  --color-sidebar: #121212;
+}
+
+/* 8. Tokyo Night */
+:root.theme-tokyo-night {
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --color-background: #eff1f7;
+  --color-foreground: #242942;
+  --color-card: #ffffff;
+  --color-card-foreground: #242942;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #242942;
+  --color-primary: #2b64d8;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #e2e6f3;
+  --color-secondary-foreground: #2c3354;
+  --color-muted: #e2e6f3;
+  --color-muted-foreground: #505a78;
+  --color-accent: #dfe7fb;
+  --color-accent-foreground: #242942;
+  --color-border: #cfd5e8;
+  --color-input: #cfd5e8;
+  --color-ring: #2b64d8;
+  --color-sidebar: #e9ecf5;
+}
+:root.dark.theme-tokyo-night {
+  --color-background: #1a1b26;
+  --color-foreground: #c0caf5;
+  --color-card: #24283b;
+  --color-card-foreground: #c0caf5;
+  --color-popover: #292e42;
+  --color-popover-foreground: #c0caf5;
+  --color-primary: #7aa2f7;
+  --color-primary-foreground: #15161e;
+  --color-secondary: #2f3549;
+  --color-secondary-foreground: #c0caf5;
+  --color-muted: #2f3549;
+  --color-muted-foreground: #9aa5ce;
+  --color-accent: #323a54;
+  --color-accent-foreground: #c0caf5;
+  --color-border: #3b4261;
+  --color-input: #3b4261;
+  --color-ring: #7aa2f7;
+  --color-sidebar: #16161e;
+}

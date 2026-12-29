@@ -9,13 +9,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
 type routerRuntime struct {
+	mu     sync.Mutex
 	Engine *gin.Engine
 	Server *http.Server
 }
@@ -32,6 +36,7 @@ func Init(ctx context.Context) func(ctx context.Context) {
 		Addr:              fmt.Sprintf("%v:%v", appConf.Bind, appConf.Port),
 		Handler:           runtime.Engine,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute,
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -61,9 +66,35 @@ func Init(ctx context.Context) func(ctx context.Context) {
 	}
 }
 
+func sanitizeTrustedProxies(raw []string) []string {
+	valid := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, _, err := net.ParseCIDR(entry); err != nil {
+				logx.WithContext(context.Background()).Warnf("ignoring invalid trusted_proxies CIDR %q: %v", entry, err)
+				continue
+			}
+		} else if net.ParseIP(entry) == nil {
+			logx.WithContext(context.Background()).Warnf("ignoring invalid trusted_proxies IP %q", entry)
+			continue
+		}
+		valid = append(valid, entry)
+	}
+	return valid
+}
+
 func NewEngine() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
+	if trusted := sanitizeTrustedProxies(conf.GetApp().EffectiveTrustedProxies()); len(trusted) > 0 {
+		_ = engine.SetTrustedProxies(trusted)
+	} else {
+		_ = engine.SetTrustedProxies(nil)
+	}
 	engine.Use(middleware.Recovery())
 	engine.Use(middleware.Logger())
 	engine.Use(middleware.V1Cors)
@@ -85,6 +116,7 @@ func NewEngine() *gin.Engine {
 
 	// ─── sub2api 对齐管理 API (/api/v1/*) ─────────────────────────────────────
 	apiV1 := engine.Group("/api/v1")
+	apiV1.Use(middleware.APIBodyLimit())
 	{
 		apiV1.GET("/settings/public", service.GetPublicSettings)
 
@@ -93,7 +125,7 @@ func NewEngine() *gin.Engine {
 		{
 			authG.POST("/register", middleware.AuthRateLimit("register", 5, time.Minute), service.V1AuthRegister)
 			authG.POST("/login", middleware.AuthRateLimit("login", 20, time.Minute), service.V1AuthLogin)
-			authG.POST("/refresh", service.V1AuthRefresh)
+			authG.POST("/refresh", middleware.AuthRateLimit("refresh", 25, time.Minute), service.V1AuthRefresh)
 			authG.POST("/logout", service.V1AuthLogout)
 			authG.POST("/send-verify-code", middleware.AuthRateLimit("send-verify-code", 5, time.Minute), service.V1AuthSendVerifyCode)
 			authG.POST("/validate-promo-code", middleware.AuthRateLimit("validate-promo", 10, time.Minute), service.V1AuthValidatePromoCode)
@@ -144,6 +176,7 @@ func NewEngine() *gin.Engine {
 			adm.GET("/dashboard/trend", service.V1AdminDashboardTrend)
 			adm.GET("/dashboard/models", service.V1AdminDashboardModels)
 			adm.GET("/dashboard/groups", service.V1AdminDashboardGroups)
+			adm.GET("/dashboard/health", service.V1AdminDashboardHealth)
 
 			// Users
 			adm.GET("/users", service.V1AdminListUsers)
@@ -246,6 +279,21 @@ func NewEngine() *gin.Engine {
 			adm.PUT("/settings", service.V1AdminUpdateSettings)
 			adm.POST("/settings/test-smtp", service.V1AdminTestSMTP)
 			adm.GET("/settings/platforms", service.V1AdminGetPlatforms)
+
+			// Platform Plugins & CPA Plugin Store
+			adm.GET("/plugins", service.V1AdminListPlugins)
+			adm.POST("/plugins/install/upload", service.V1AdminInstallPluginUpload)
+			adm.POST("/plugins/install/url", service.V1AdminInstallPluginURL)
+			adm.POST("/plugins/install/remote", service.V1AdminInstallPluginRemote)
+			adm.POST("/plugins/:id/enable", service.V1AdminEnablePlugin)
+			adm.POST("/plugins/:id/disable", service.V1AdminDisablePlugin)
+			adm.POST("/plugins/:id/reload", service.V1AdminReloadPlugin)
+			adm.PUT("/plugins/:id/config", service.V1AdminUpdatePluginConfig)
+			adm.GET("/plugins/:id/logs", service.V1AdminGetPluginLogs)
+			adm.DELETE("/plugins/:id", service.V1AdminUninstallPlugin)
+
+			adm.GET("/plugin-store", service.V1AdminListPluginStore)
+			adm.POST("/plugin-store/:id/install", service.V1AdminInstallStorePlugin)
 		}
 	}
 
@@ -255,6 +303,7 @@ func NewEngine() *gin.Engine {
 
 	// ─── AI 网关 (/v1/*) ─────────────────────────────────────────────────────
 	v1Router := engine.Group("/v1")
+	v1Router.Use(middleware.MaxBodyBytes(32 << 20))
 	v1Router.Use(middleware.V1Auth)
 	{
 		v1Router.GET("/accTokens", service.AccTokens)
@@ -276,10 +325,13 @@ func NewEngine() *gin.Engine {
 }
 
 func HandlerGinEngine(w http.ResponseWriter, r *http.Request) {
+	runtime.mu.Lock()
 	if runtime.Engine == nil {
 		runtime.Engine = NewEngine()
 	}
-	runtime.Engine.ServeHTTP(w, r)
+	eng := runtime.Engine
+	runtime.mu.Unlock()
+	eng.ServeHTTP(w, r)
 }
 
 func Ping(c *gin.Context) {

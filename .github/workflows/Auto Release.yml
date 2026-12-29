@@ -5,7 +5,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
   actions: write
 
 env:
@@ -22,6 +21,34 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Get Release Name
+        shell: bash
+        id: grn
+        env:
+          RELEASE_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          release_tag="$(printf '%s' "$RELEASE_MESSAGE" | head -n 1 | awk '{print $1}')"
+          if [[ ! "$release_tag" =~ ^release-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $release_tag" >&2
+            exit 1
+          fi
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: web/frontend/package-lock.json
+
+      - name: Build Frontend SPA
+        run: |
+          set -euo pipefail
+          cd web/frontend
+          npm ci
+          npm run build
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -30,13 +57,14 @@ jobs:
 
       - name: Build Binary
         run: |
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o ${{ env.APP_NAME }} -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp ${{ env.APP_NAME }} artifact/${{ env.APP_NAME }} && cd artifact && tar -czvf ../${{ env.APP_NAME }}-linux-amd64.tar.gz * && cd ..
-          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -o ${{ env.APP_NAME }} -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp ${{ env.APP_NAME }} artifact/${{ env.APP_NAME }} && cd artifact && tar -czvf ../${{ env.APP_NAME }}-darwin-amd64.tar.gz * && cd ..
-          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -o ${{ env.APP_NAME }} -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp ${{ env.APP_NAME }} artifact/${{ env.APP_NAME }} && cd artifact && tar -czvf ../${{ env.APP_NAME }}-freebsd-amd64.tar.gz * && cd ..
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o ${{ env.APP_NAME }} -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp ${{ env.APP_NAME }} artifact/${{ env.APP_NAME }}.exe && cd artifact && tar -czvf ../${{ env.APP_NAME }}-windows-amd64.tar.gz * && cd ..
+          set -euo pipefail
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$APP_NAME" -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp "$APP_NAME" "artifact/$APP_NAME" && (cd artifact && tar -czvf "../${APP_NAME}-linux-amd64.tar.gz" *)
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -o "$APP_NAME" -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp "$APP_NAME" "artifact/$APP_NAME" && (cd artifact && tar -czvf "../${APP_NAME}-darwin-amd64.tar.gz" *)
+          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -o "$APP_NAME" -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp "$APP_NAME" "artifact/$APP_NAME" && (cd artifact && tar -czvf "../${APP_NAME}-freebsd-amd64.tar.gz" *)
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o "$APP_NAME" -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp "$APP_NAME" "artifact/${APP_NAME}.exe" && (cd artifact && tar -czvf "../${APP_NAME}-windows-amd64.tar.gz" *)
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ env.APP_NAME }}-pre-built.zip
           path: |
@@ -45,25 +73,20 @@ jobs:
             ${{ env.APP_NAME }}-darwin-amd64.tar.gz
             ${{ env.APP_NAME }}-freebsd-amd64.tar.gz
 
-      - name: Get Release Name
-        shell: bash
-        id: grn
-        env:
-          RELEASE_MESSAGE: ${{ github.event.head_commit.message }}
-        run: |
-          release_tag="$(printf '%s' "$RELEASE_MESSAGE" | head -n 1 | awk '{print $1}')"
-          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
-
       - name: Generate Changelog
+        shell: bash
         id: changelog
         env:
+          RELEASE_TAG: ${{ steps.grn.outputs.tag }}
+          GIT_SHA: ${{ github.sha }}
           RELEASE_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          set -euo pipefail
           {
-            echo "${{ steps.grn.outputs.tag }}"
-            echo
-            echo "Commit: ${{ github.sha }}"
-            echo
+            printf '%s\n' "$RELEASE_TAG"
+            printf '\n'
+            printf 'Commit: %s\n' "$GIT_SHA"
+            printf '\n'
             printf '%s\n' "$RELEASE_MESSAGE"
           } > CHANGELOG.md
 

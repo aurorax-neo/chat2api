@@ -140,12 +140,15 @@ func (s *Store) ListSubscriptionsPage(p PageParams) PageResult[*Subscription] {
 	if err != nil {
 		return NewPageResult([]*Subscription{}, total, page, pageSize)
 	}
-	defer rows.Close()
 	items := make([]*Subscription, 0)
 	for rows.Next() {
 		if x, err := scanSubscription(rows); err == nil {
-			items = append(items, s.normalizeSubWindows(x))
+			items = append(items, x)
 		}
+	}
+	_ = rows.Close()
+	for i, x := range items {
+		items[i] = s.normalizeSubWindows(x)
 	}
 	return NewPageResult(items, total, page, pageSize)
 }
@@ -194,22 +197,53 @@ func (s *Store) AssignSubscription(in SubscriptionAssignInput) (*Subscription, e
 	if days <= 0 {
 		days = 30
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	now := time.Now()
-	if existing := s.GetActiveUserGroupSubscription(in.UserID, in.GroupID); existing != nil {
-		return s.ExtendSubscription(existing.ID, days)
-	}
-	dayStart, weekStart, monthStart := currentWindowStarts(now)
-	exp := now.AddDate(0, 0, days).Unix()
-	res, err := s.db.Exec(
-		`INSERT INTO subscriptions(user_id, group_id, status, daily_usage_usd, weekly_usage_usd, monthly_usage_usd, daily_window_start, weekly_window_start, monthly_window_start, expires_at, assigned_by, notes, created_at, updated_at)
-		 VALUES(?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		in.UserID, in.GroupID, StatusActive, dayStart, weekStart, monthStart, exp, in.AssignedBy, strings.TrimSpace(in.Notes), now.Unix(), now.Unix(),
-	)
+	nowUnix := now.Unix()
+	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
-	return s.GetSubscription(id), nil
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID, existingExp int64
+	err = tx.QueryRow(
+		`SELECT id, expires_at FROM subscriptions WHERE user_id = ? AND group_id = ? AND status = ? AND (expires_at = 0 OR expires_at > ?) ORDER BY expires_at DESC LIMIT 1`,
+		in.UserID, in.GroupID, StatusActive, nowUnix,
+	).Scan(&existingID, &existingExp)
+
+	var targetID int64
+	if err == nil && existingID > 0 {
+		base := fromUnix(existingExp)
+		if existingExp <= 0 || base.Before(now) {
+			base = now
+		}
+		newExp := base.AddDate(0, 0, days).Unix()
+		if _, err := tx.Exec(`UPDATE subscriptions SET expires_at = ?, status = ?, updated_at = ? WHERE id = ?`, newExp, StatusActive, nowUnix, existingID); err != nil {
+			return nil, err
+		}
+		targetID = existingID
+	} else {
+		dayStart, weekStart, monthStart := currentWindowStarts(now)
+		exp := now.AddDate(0, 0, days).Unix()
+		res, err := tx.Exec(
+			`INSERT INTO subscriptions(user_id, group_id, status, daily_usage_usd, weekly_usage_usd, monthly_usage_usd, daily_window_start, weekly_window_start, monthly_window_start, expires_at, assigned_by, notes, created_at, updated_at)
+			 VALUES(?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			in.UserID, in.GroupID, StatusActive, dayStart, weekStart, monthStart, exp, in.AssignedBy, strings.TrimSpace(in.Notes), nowUnix, nowUnix,
+		)
+		if err != nil {
+			return nil, err
+		}
+		targetID, _ = res.LastInsertId()
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetSubscription(targetID), nil
 }
 
 func (s *Store) ExtendSubscription(id int64, days int) (*Subscription, error) {
@@ -439,6 +473,9 @@ func (s *Store) GenerateRedeemCodes(in RedeemGenerateInput) ([]*RedeemCode, erro
 	default:
 		typ = "balance"
 	}
+	if !IsFiniteFloat(in.Value) {
+		return nil, fmt.Errorf("%w: value must be a finite number", ErrInvalidInput)
+	}
 	if (typ == "balance" || typ == "concurrency") && in.Value <= 0 {
 		return nil, fmt.Errorf("%w: value must be > 0", ErrInvalidInput)
 	}
@@ -619,6 +656,12 @@ func (s *Store) RedeemCodeForUser(userID int64, code string) (*RedeemResult, err
 	if exp > 0 && exp <= nowUnix {
 		return nil, fmt.Errorf("%w: redeem code has expired", ErrConflict)
 	}
+	if typ == "subscription" {
+		var grpExists int64
+		if err := tx.QueryRow(`SELECT id FROM groups WHERE id = ?`, groupID).Scan(&grpExists); err != nil || grpExists <= 0 {
+			return nil, fmt.Errorf("%w: target subscription group no longer exists", ErrNotFound)
+		}
+	}
 
 	res, err := tx.Exec(
 		`UPDATE redeem_codes SET status='used', used_by=?, used_by_user_id=?, used_at=?, updated_at=? WHERE id=? AND status='unused'`,
@@ -784,8 +827,8 @@ func (s *Store) CreatePromoCode(in PromoCodeInput) (*PromoCode, error) {
 	if code == "" {
 		code = "PROMO-" + strings.ToUpper(RandomToken(4))
 	}
-	if in.BonusAmount < 0 {
-		return nil, fmt.Errorf("%w: bonus_amount must be >= 0", ErrInvalidInput)
+	if !IsFiniteFloat(in.BonusAmount) || in.BonusAmount < 0 {
+		return nil, fmt.Errorf("%w: bonus_amount must be a finite number >= 0", ErrInvalidInput)
 	}
 	st := normalizeStatus(in.Status, StatusActive)
 	if st == StatusInactive {
@@ -815,7 +858,10 @@ func (s *Store) UpdatePromoCode(id int64, upd PromoCodeUpdate) (*PromoCode, erro
 	if p == nil {
 		return nil, fmt.Errorf("%w: promo code %d", ErrNotFound, id)
 	}
-	if upd.BonusAmount != nil && *upd.BonusAmount >= 0 {
+	if upd.BonusAmount != nil {
+		if !IsFiniteFloat(*upd.BonusAmount) || *upd.BonusAmount < 0 {
+			return nil, fmt.Errorf("%w: bonus_amount must be a finite number >= 0", ErrInvalidInput)
+		}
 		p.BonusAmount = *upd.BonusAmount
 	}
 	if upd.MaxUses != nil && *upd.MaxUses >= 0 {
@@ -932,6 +978,18 @@ type UsageSettlementInput struct {
 }
 
 func (s *Store) SettleRequestUsage(in UsageSettlementInput) (*UsageLog, error) {
+	if in.InputTokens < 0 {
+		in.InputTokens = 0
+	}
+	if in.OutputTokens < 0 {
+		in.OutputTokens = 0
+	}
+	if in.ReasoningTokens < 0 {
+		in.ReasoningTokens = 0
+	}
+	if in.ImageCount < 0 {
+		in.ImageCount = 0
+	}
 	cfg := s.GetSystemSettings()
 	group := s.GetGroup(in.GroupID)
 	rate := 1.0
@@ -955,7 +1013,14 @@ func (s *Store) SettleRequestUsage(in UsageSettlementInput) (*UsageLog, error) {
 		tokenCost := (float64(in.InputTokens)*cfg.DefaultInputPricePer1M + float64(effectiveOut)*cfg.DefaultOutputPricePer1M) / 1_000_000.0
 		costUSD += tokenCost * rate
 	}
+	if !IsFiniteFloat(costUSD) || costUSD < 0 {
+		costUSD = 0
+	}
+	rawPositive := costUSD > 0
 	costUSD = math.Round(costUSD*1_000_000) / 1_000_000
+	if rawPositive && costUSD == 0 {
+		costUSD = 0.000001
+	}
 	totalTokens := in.InputTokens + effectiveOut
 	if totalTokens < 0 {
 		totalTokens = 0
@@ -992,16 +1057,22 @@ func (s *Store) SettleRequestUsage(in UsageSettlementInput) (*UsageLog, error) {
 	logID, _ := res.LastInsertId()
 
 	if in.APIKeyID > 0 {
-		_, _ = tx.Exec(
+		if _, err := tx.Exec(
 			`UPDATE api_keys SET used_tokens = used_tokens + ?, quota_used = quota_used + ?, last_used_at = ?, updated_at = ? WHERE id = ?`,
 			totalTokens, costUSD, nowUnix, nowUnix, in.APIKeyID,
-		)
+		); err != nil {
+			return nil, err
+		}
 	}
 	if in.AccountID > 0 {
-		_, _ = tx.Exec(`UPDATE accounts SET last_used_at = ? WHERE id = ?`, nowUnix, in.AccountID)
+		if _, err := tx.Exec(`UPDATE accounts SET last_used_at = ? WHERE id = ?`, nowUnix, in.AccountID); err != nil {
+			return nil, err
+		}
 	}
 	if in.UserID > 0 {
-		_, _ = tx.Exec(`UPDATE users SET used_tokens = used_tokens + ?, updated_at = ? WHERE id = ?`, totalTokens, nowUnix, in.UserID)
+		if _, err := tx.Exec(`UPDATE users SET used_tokens = used_tokens + ?, updated_at = ? WHERE id = ?`, totalTokens, nowUnix, in.UserID); err != nil {
+			return nil, err
+		}
 		if costUSD > 0 {
 			if subType == SubTypeSubscription {
 				dayStart, weekStart, monthStart := currentWindowStarts(now)
@@ -1025,16 +1096,20 @@ func (s *Store) SettleRequestUsage(in UsageSettlementInput) (*UsageLog, error) {
 						mUse = 0
 						mStart = monthStart
 					}
-					_, _ = tx.Exec(
+					if _, err := tx.Exec(
 						`UPDATE subscriptions SET daily_usage_usd=?, weekly_usage_usd=?, monthly_usage_usd=?, daily_window_start=?, weekly_window_start=?, monthly_window_start=?, updated_at=? WHERE id=?`,
 						dUse+costUSD, wUse+costUSD, mUse+costUSD, dStart, wStart, mStart, nowUnix, subID,
-					)
+					); err != nil {
+						return nil, err
+					}
 				}
 			} else {
 				var role string
 				_ = tx.QueryRow(`SELECT role FROM users WHERE id = ?`, in.UserID).Scan(&role)
 				if role != RoleAdmin {
-					_, _ = tx.Exec(`UPDATE users SET balance = MAX(0, balance - ?), updated_at = ? WHERE id = ?`, costUSD, nowUnix, in.UserID)
+					if _, err := tx.Exec(`UPDATE users SET balance = MAX(0, balance - ?), updated_at = ? WHERE id = ?`, costUSD, nowUnix, in.UserID); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -1069,9 +1144,18 @@ func (s *Store) APIKeyWindowSpend(apiKeyID int64) (spend5h, spend1d, spend7d flo
 		return 0, 0, 0
 	}
 	now := time.Now().Unix()
-	_ = s.db.QueryRow(`SELECT COALESCE(SUM(cost_usd),0) FROM usage_logs WHERE api_key_id = ? AND created_at >= ?`, apiKeyID, now-5*3600).Scan(&spend5h)
-	_ = s.db.QueryRow(`SELECT COALESCE(SUM(cost_usd),0) FROM usage_logs WHERE api_key_id = ? AND created_at >= ?`, apiKeyID, now-24*3600).Scan(&spend1d)
-	_ = s.db.QueryRow(`SELECT COALESCE(SUM(cost_usd),0) FROM usage_logs WHERE api_key_id = ? AND created_at >= ?`, apiKeyID, now-7*24*3600).Scan(&spend7d)
+	t5h := now - 5*3600
+	t1d := now - 24*3600
+	t7d := now - 7*24*3600
+	_ = s.db.QueryRow(
+		`SELECT
+			COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_usd ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_usd ELSE 0 END), 0),
+			COALESCE(SUM(cost_usd), 0)
+		 FROM usage_logs
+		 WHERE api_key_id = ? AND created_at >= ?`,
+		t5h, t1d, apiKeyID, t7d,
+	).Scan(&spend5h, &spend1d, &spend7d)
 	return
 }
 

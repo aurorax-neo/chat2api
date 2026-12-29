@@ -33,10 +33,32 @@ func CountTokens(text string) int {
 	if text == "" {
 		return 0
 	}
+	// 实测 tiktoken 对超长纯中文文本（如 36 万字符）耗时可达 ~40s，会拖垮大上下文请求与 413 恢复路径；
+	// 超过阈值后改用 O(n) 的保守估算（ASCII 约 4 字符/token，非 ASCII 约 1 字/token）。
+	if utf8.RuneCountInString(text) > 16000 {
+		return cjkAwareApproxTokens(text)
+	}
 	if enc := getTokenEncoder(); enc != nil {
 		return len(enc.Encode(text, nil, nil))
 	}
 	return approximateTokens(text)
+}
+
+// cjkAwareApproxTokens 不依赖 tiktoken 的保守 token 估算。
+func cjkAwareApproxTokens(text string) int {
+	units := 0
+	for _, r := range text {
+		if r < 0x80 {
+			units++
+		} else {
+			units += 4
+		}
+	}
+	tokens := (units + 3) / 4
+	if tokens < 1 && strings.TrimSpace(text) != "" {
+		tokens = 1
+	}
+	return tokens
 }
 
 func approximateTokens(text string) int {

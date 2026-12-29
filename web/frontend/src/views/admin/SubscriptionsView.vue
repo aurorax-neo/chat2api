@@ -1,26 +1,40 @@
 <template>
-  <TablePageLayout title="分组订阅管理" subtitle="为用户分配分组订阅、延期、重置周期用量或撤销恢复">
+  <TablePageLayout
+    title="分组订阅管理"
+    subtitle="为用户分配分组订阅、延期、重置周期用量或撤销恢复"
+    :refreshing="loading"
+    :show-refresh="true"
+    @refresh="load()"
+  >
     <template #actions>
-      <button type="button" class="btn-primary btn-sm" @click="openAssign">
+      <button type="button" class="btn-primary h-9 px-3.5 text-xs" @click="openAssign">
         <Icon name="plus" size="xs" /> 分配订阅
       </button>
     </template>
 
     <template #filters>
-      <input
-        v-model.trim="filters.search"
-        type="text"
-        placeholder="搜索用户邮箱、分组名或备注..."
-        class="input max-w-xs"
-        @keyup.enter="load(1)"
+      <div class="relative w-full sm:w-64">
+        <Icon name="search" size="xs" class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+        <input
+          v-model.trim="filters.search"
+          type="text"
+          placeholder="搜索用户邮箱、分组名或备注..."
+          class="input pl-8"
+          @keyup.enter="load(1)"
+        />
+      </div>
+      <SegmentedPillGroup
+        v-model="filters.status"
+        :options="[
+          { label: '全部', value: '' },
+          { label: '生效中', value: 'active' },
+          { label: '已过期', value: 'expired' },
+          { label: '已撤销', value: 'revoked' },
+        ]"
+        aria-label="按订阅状态筛选"
+        @update:model-value="load(1)"
       />
-      <select v-model="filters.status" class="input w-36" @change="load(1)">
-        <option value="">全部状态</option>
-        <option value="active">生效中</option>
-        <option value="expired">已过期</option>
-        <option value="revoked">已撤销</option>
-      </select>
-      <button type="button" class="btn-secondary btn-sm" @click="load(1)">查询</button>
+      <button type="button" class="btn-secondary" @click="load(1)">查询</button>
     </template>
 
     <table class="min-w-full text-sm">
@@ -35,26 +49,26 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-if="loading">
-          <td colspan="6" class="px-5 py-10 text-center text-gray-400">加载中...</td>
+        <tr v-if="loading && items.length === 0">
+          <td colspan="6" class="px-5 py-10 text-center text-xs text-muted-foreground">加载中...</td>
         </tr>
         <tr v-else-if="items.length === 0">
-          <td colspan="6" class="px-5 py-10 text-center text-gray-400">暂无分组订阅</td>
+          <td colspan="6" class="px-5 py-10 text-center text-xs text-muted-foreground">暂无分组订阅</td>
         </tr>
         <tr v-for="s in items" :key="s.id" class="table-row">
           <td class="px-5 py-3.5 text-xs">
-            <div class="font-medium text-gray-900 dark:text-white">{{ s.user_email || `User #${s.user_id}` }}</div>
-            <div v-if="s.notes" class="text-gray-400">{{ s.notes }}</div>
+            <div class="font-medium text-foreground">{{ s.user_email || `User #${s.user_id}` }}</div>
+            <div v-if="s.notes" class="text-muted-foreground">{{ s.notes }}</div>
           </td>
           <td class="px-4 py-3.5">
-            <span class="rounded-md bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
+            <span class="rounded-md border border-info/25 bg-info/10 px-2.5 py-0.5 text-xs font-medium text-info">
               {{ s.group_name || `#${s.group_id}` }}
             </span>
           </td>
-          <td class="px-4 py-3.5 font-mono text-xs text-gray-700 dark:text-gray-300">
+          <td class="num px-4 py-3.5 font-mono text-xs text-foreground">
             {{ formatUSD(s.daily_usage_usd) }} / {{ formatUSD(s.weekly_usage_usd) }} / {{ formatUSD(s.monthly_usage_usd) }}
           </td>
-          <td class="px-4 py-3.5 text-xs text-gray-500 dark:text-dark-400">{{ formatDateTime(s.expires_at) }}</td>
+          <td class="num whitespace-nowrap px-4 py-3.5 text-xs text-muted-foreground">{{ formatDateTime(s.expires_at) }}</td>
           <td class="px-4 py-3.5">
             <StatusBadge :status="s.status" />
           </td>
@@ -65,15 +79,15 @@
               <button
                 v-if="s.status === 'active'"
                 type="button"
-                class="btn-ghost btn-sm text-rose-600"
-                @click="revokeSub(s)"
+                class="btn-ghost btn-sm text-destructive"
+                @click="revokeTarget = s"
               >
                 撤销
               </button>
               <button
                 v-else-if="s.status === 'revoked'"
                 type="button"
-                class="btn-ghost btn-sm text-emerald-600"
+                class="btn-ghost btn-sm text-emerald-600 dark:text-emerald-400"
                 @click="restoreSub(s)"
               >
                 恢复
@@ -85,29 +99,36 @@
     </table>
 
     <template #pagination>
-      <Pagination :page="page" :pages="pages" :total="total" @change="load" />
+      <Pagination :page="page" :pages="pages" :total="total" :page-size="pageSize" @change="load" @update:page-size="onPageSizeChange" />
     </template>
   </TablePageLayout>
 
   <BaseModal :show="assignOpen" title="分配分组订阅" width="md" @close="assignOpen = false">
-    <form class="space-y-4" @submit.prevent="submitAssign">
+    <form id="assign-sub-form" class="space-y-4" @submit.prevent="submitAssign">
       <div>
         <label class="input-label">选择用户 *</label>
-        <select v-model.number="form.user_id" required class="input">
-          <option v-for="u in users" :key="u.id" :value="u.id">{{ u.email }} ({{ u.username }})</option>
-        </select>
+        <UiSelect
+          :model-value="form.user_id"
+          :options="userOptions"
+          :searchable="true"
+          search-placeholder="输入邮箱或用户名远程检索..."
+          placeholder="选择用户"
+          @search="onUserSearch"
+          @update:model-value="onSelectUser"
+        />
       </div>
       <div>
         <label class="input-label">选择分组 *</label>
-        <select v-model.number="form.group_id" required class="input">
-          <option v-for="g in groups" :key="g.id" :value="g.id">
-            {{ g.name }} ({{ g.subscription_type }})
-          </option>
-        </select>
+        <UiSelect
+          :model-value="form.group_id"
+          :options="groupOptions"
+          placeholder="选择分组"
+          @update:model-value="(v) => (form.group_id = Number(v))"
+        />
       </div>
       <div>
         <label class="input-label">有效天数 *</label>
-        <input v-model.number="form.validity_days" type="number" min="1" required class="input" />
+        <input v-model.number="form.validity_days" type="number" min="1" required class="input num" />
       </div>
       <div>
         <label class="input-label">备注</label>
@@ -116,19 +137,31 @@
     </form>
     <template #footer>
       <button type="button" class="btn-secondary btn-sm" @click="assignOpen = false">取消</button>
-      <button type="button" class="btn-primary btn-sm" :disabled="saving" @click="submitAssign">确认分配</button>
+      <button type="submit" form="assign-sub-form" class="btn-primary btn-sm" :disabled="saving">确认分配</button>
     </template>
   </BaseModal>
+
+  <ConfirmDialog
+    :show="!!revokeTarget"
+    title="撤销分组订阅"
+    :message="`确认撤销用户「${revokeTarget?.user_email}」的「${revokeTarget?.group_name}」订阅？撤销后可随时恢复。`"
+    confirm-text="确认撤销"
+    @cancel="revokeTarget = null"
+    @confirm="confirmRevokeSub"
+  />
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import TablePageLayout from '@/components/layout/TablePageLayout.vue'
-import BaseModal from '@/components/common/BaseModal.vue'
-import StatusBadge from '@/components/common/StatusBadge.vue'
-import Pagination from '@/components/common/Pagination.vue'
-import Icon from '@/components/icons/Icon.vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { adminApi } from '@/api/admin'
+import BaseModal from '@/components/common/BaseModal.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import Pagination from '@/components/common/Pagination.vue'
+import StatusBadge from '@/components/common/StatusBadge.vue'
+import Icon from '@/components/icons/Icon.vue'
+import TablePageLayout from '@/components/layout/TablePageLayout.vue'
+import SegmentedPillGroup from '@/components/ui/SegmentedPillGroup.vue'
+import UiSelect from '@/components/ui/UiSelect.vue'
 import { useToastStore } from '@/stores/toast'
 import type { Group, Subscription, User } from '@/types/api'
 import { formatDateTime, formatUSD } from '@/utils/format'
@@ -140,34 +173,95 @@ const items = ref<Subscription[]>([])
 const users = ref<User[]>([])
 const groups = ref<Group[]>([])
 const page = ref(1)
+const pageSize = ref(20)
 const pages = ref(1)
 const total = ref(0)
 const filters = reactive({ search: '', status: '' })
 
 const assignOpen = ref(false)
+const revokeTarget = ref<Subscription | null>(null)
+const pinnedUser = ref<User | null>(null)
 const form = reactive({ user_id: 0, group_id: 0, validity_days: 30, notes: '' })
 
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+let userSearchSeq = 0
+let loadSeq = 0
+
+const userOptions = computed(() => {
+  const list = [...users.value]
+  if (pinnedUser.value && !list.some((u) => u.id === pinnedUser.value?.id)) {
+    list.unshift(pinnedUser.value)
+  }
+  return list.map((u) => ({
+    label: u.email,
+    value: u.id,
+    description: u.username ? `${u.username} · #${u.id}` : `#${u.id}`,
+  }))
+})
+
+const groupOptions = computed(() =>
+  groups.value.map((g) => ({
+    label: g.name,
+    value: g.id,
+    description: g.subscription_type === 'subscription' ? '订阅制分组' : '余额制分组',
+  })),
+)
+
+function onSelectUser(v: string | number) {
+  const uid = Number(v) || 0
+  form.user_id = uid
+  pinnedUser.value = users.value.find((u) => u.id === uid) || pinnedUser.value
+}
+
+function onUserSearch(q: string) {
+  if (searchTimer) clearTimeout(searchTimer)
+  const seq = ++userSearchSeq
+  searchTimer = setTimeout(async () => {
+    try {
+      const res = await adminApi.listUsers({ page: 1, page_size: 200, search: q.trim() || undefined })
+      if (seq === userSearchSeq) {
+        users.value = res.items
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, 220)
+}
+
+function onPageSizeChange(size: number) {
+  pageSize.value = size
+  void load(1)
+}
+
 async function load(p = page.value) {
+  const seq = ++loadSeq
   loading.value = true
   try {
     const res = await adminApi.listSubscriptions({
       page: p,
-      page_size: 20,
+      page_size: pageSize.value,
       search: filters.search || undefined,
       status: filters.status || undefined,
     })
+    if (seq !== loadSeq) return
     items.value = res.items
     page.value = res.page
     pages.value = res.pages
     total.value = res.total
+  } catch (err) {
+    if (seq !== loadSeq) return
+    toast.error(err instanceof Error ? err.message : '加载分组订阅失败')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
 function openAssign() {
+  onUserSearch('')
+  const firstUser = users.value[0] || null
+  pinnedUser.value = firstUser
   Object.assign(form, {
-    user_id: users.value[0]?.id || 0,
+    user_id: firstUser?.id || 0,
     group_id: groups.value[0]?.id || 0,
     validity_days: 30,
     notes: '',
@@ -178,7 +272,10 @@ function openAssign() {
 async function submitAssign() {
   saving.value = true
   try {
-    await adminApi.assignSubscription({ ...form })
+    await adminApi.assignSubscription({
+      ...form,
+      validity_days: Math.max(1, Math.trunc(Number(form.validity_days) || 30)),
+    })
     toast.success('已分配订阅')
     assignOpen.value = false
     await load(1)
@@ -190,21 +287,35 @@ async function submitAssign() {
 }
 
 async function extendSub(s: Subscription) {
-  await adminApi.extendSubscription(s.id, 30)
-  toast.success('已延期 30 天')
-  await load()
+  try {
+    await adminApi.extendSubscription(s.id, 30)
+    toast.success('已延期 30 天')
+    await load()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '延期失败')
+  }
 }
 
 async function resetQuota(s: Subscription) {
-  await adminApi.resetSubscriptionQuota(s.id)
-  toast.success('周期用量已重置')
-  await load()
+  try {
+    await adminApi.resetSubscriptionQuota(s.id)
+    toast.success('周期用量已重置')
+    await load()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '重置用量失败')
+  }
 }
 
-async function revokeSub(s: Subscription) {
-  await adminApi.revokeSubscription(s.id)
-  toast.success('已撤销订阅')
-  await load()
+async function confirmRevokeSub() {
+  if (!revokeTarget.value) return
+  try {
+    await adminApi.revokeSubscription(revokeTarget.value.id)
+    toast.success('已撤销订阅')
+    revokeTarget.value = null
+    await load()
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '撤销失败')
+  }
 }
 
 async function restoreSub(s: Subscription) {
@@ -218,8 +329,20 @@ async function restoreSub(s: Subscription) {
 }
 
 onMounted(async () => {
-  const [u, g] = await Promise.all([adminApi.listUsers({ page: 1, page_size: 100 }), adminApi.listAllGroups(), load(1)])
-  users.value = u.items
-  groups.value = g
+  try {
+    const [u, g] = await Promise.all([
+      adminApi.listUsers({ page: 1, page_size: 200 }),
+      adminApi.listAllGroups(),
+      load(1),
+    ])
+    users.value = u.items
+    groups.value = g
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '加载订阅数据失败')
+  }
+})
+
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer)
 })
 </script>

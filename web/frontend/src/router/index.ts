@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import AppLayout from '@/components/layout/AppLayout.vue'
+import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 
 const routes: RouteRecordRaw[] = [
@@ -76,6 +77,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/user/ProfileView.vue'),
         meta: { title: '个人设置' },
       },
+      {
+        path: 'theme',
+        name: 'theme-settings',
+        component: () => import('@/views/common/ThemeSettingsView.vue'),
+        meta: { title: '主题外观' },
+      },
       // Admin Portal
       {
         path: 'admin',
@@ -137,6 +144,12 @@ const routes: RouteRecordRaw[] = [
         meta: { requiresAdmin: true, title: '全站用量明细' },
       },
       {
+        path: 'admin/plugins',
+        name: 'admin-plugins',
+        component: () => import('@/views/admin/PluginsView.vue'),
+        meta: { requiresAdmin: true, title: '平台插件中心' },
+      },
+      {
         path: 'admin/ops',
         name: 'admin-ops',
         component: () => import('@/views/admin/OpsView.vue'),
@@ -180,6 +193,13 @@ router.beforeEach(async (to) => {
   }
 
   return true
+})
+
+router.afterEach((to) => {
+  const appStore = useAppStore()
+  const siteName = appStore.publicSettings.site_name || 'Chat2API'
+  const pageTitle = typeof to.meta.title === 'string' ? to.meta.title : ''
+  document.title = pageTitle ? `${pageTitle} · ${siteName}` : siteName
 })
 
 export default router

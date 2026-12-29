@@ -1,10 +1,11 @@
-import { getAccessToken, http } from './http'
+import { fetchTextWithAuth, http } from './http'
 import type {
   APIKey,
   Account,
   AdminDashboardStats,
   AdminRealtimeStats,
   AuditLog,
+  DashboardHealthSummary,
   Group,
   GroupStat,
   ModelStat,
@@ -12,6 +13,9 @@ import type {
   MonitorItem,
   PageResult,
   PlatformDescriptor,
+  PluginItem,
+  PluginLogsResponse,
+  PluginStoreResponse,
   PromoCode,
   ProxyItem,
   RedeemCode,
@@ -25,11 +29,18 @@ import type {
 
 export const adminApi = {
   // Dashboard
-  getDashboardStats: () => http.get<AdminDashboardStats>('/api/v1/admin/dashboard/stats'),
-  getDashboardRealtime: () => http.get<AdminRealtimeStats>('/api/v1/admin/dashboard/realtime'),
-  getDashboardTrend: (days = 7) => http.get<TrendPoint[]>('/api/v1/admin/dashboard/trend', { days }),
-  getDashboardModels: (days = 7) => http.get<ModelStat[]>('/api/v1/admin/dashboard/models', { days }),
-  getDashboardGroups: (days = 7) => http.get<GroupStat[]>('/api/v1/admin/dashboard/groups', { days }),
+  getDashboardStats: (signal?: AbortSignal) =>
+    http.get<AdminDashboardStats>('/api/v1/admin/dashboard/stats', undefined, false, signal),
+  getDashboardRealtime: (signal?: AbortSignal) =>
+    http.get<AdminRealtimeStats>('/api/v1/admin/dashboard/realtime', undefined, false, signal),
+  getDashboardTrend: (days = 7, signal?: AbortSignal) =>
+    http.get<TrendPoint[]>('/api/v1/admin/dashboard/trend', { days }, false, signal),
+  getDashboardModels: (days = 7, signal?: AbortSignal) =>
+    http.get<ModelStat[]>('/api/v1/admin/dashboard/models', { days }, false, signal),
+  getDashboardGroups: (days = 7, signal?: AbortSignal) =>
+    http.get<GroupStat[]>('/api/v1/admin/dashboard/groups', { days }, false, signal),
+  getDashboardHealth: (hours = 24, signal?: AbortSignal) =>
+    http.get<DashboardHealthSummary>('/api/v1/admin/dashboard/health', { hours }, false, signal),
 
   // Users
   listUsers: (params?: { page?: number; page_size?: number; search?: string; status?: string; role?: string }) =>
@@ -150,17 +161,8 @@ export const adminApi = {
   deleteRedeemCode: (id: number) => http.delete<{ deleted: boolean }>(`/api/v1/admin/redeem-codes/${id}`),
   batchDeleteRedeemCodes: (ids: number[]) =>
     http.post<{ deleted: number }>('/api/v1/admin/redeem-codes/batch-delete', { ids }),
-  exportRedeemCodes: async (params?: { status?: string; type?: string }) => {
-    const search = new URLSearchParams()
-    if (params?.status) search.set('status', params.status)
-    if (params?.type) search.set('type', params.type)
-    const qs = search.toString()
-    const resp = await fetch(`/api/v1/admin/redeem-codes/export${qs ? `?${qs}` : ''}`, {
-      headers: { Authorization: `Bearer ${getAccessToken()}` },
-    })
-    if (!resp.ok) throw new Error('导出失败')
-    return resp.text()
-  },
+  exportRedeemCodes: (params?: { search?: string; status?: string; type?: string }) =>
+    fetchTextWithAuth('/api/v1/admin/redeem-codes/export', params),
 
   listPromoCodes: (params?: { page?: number; page_size?: number; search?: string; status?: string }) =>
     http.get<PageResult<PromoCode>>('/api/v1/admin/promo-codes', params),
@@ -170,14 +172,19 @@ export const adminApi = {
   deletePromoCode: (id: number) => http.delete<{ deleted: boolean }>(`/api/v1/admin/promo-codes/${id}`),
 
   // Usage & Ops
-  listUsage: (params?: {
-    page?: number
-    page_size?: number
-    user_id?: number
-    api_key_id?: number
-    group_id?: number
-    model?: string
-  }) => http.get<PageResult<UsageLog>>('/api/v1/admin/usage', params),
+  listUsage: (
+    params?: {
+      page?: number
+      page_size?: number
+      user_id?: number
+      api_key_id?: number
+      group_id?: number
+      model?: string
+      start_time?: number
+      end_time?: number
+    },
+    signal?: AbortSignal,
+  ) => http.get<PageResult<UsageLog>>('/api/v1/admin/usage', params, false, signal),
 
   listMonitors: () => http.get<MonitorItem[]>('/api/v1/admin/monitors'),
   createMonitor: (payload: Record<string, unknown>) => http.post<MonitorItem>('/api/v1/admin/monitors', payload),
@@ -202,4 +209,29 @@ export const adminApi = {
   testSMTP: (payload: Record<string, unknown>) =>
     http.post<{ sent: boolean; to: string }>('/api/v1/admin/settings/test-smtp', payload),
   getPlatforms: () => http.get<PlatformDescriptor[]>('/api/v1/admin/settings/platforms'),
+
+  // Platform Plugins & CPA Plugin Store
+  listPlugins: () => http.get<PluginItem[]>('/api/v1/admin/plugins'),
+  installPluginUpload: (formData: FormData) =>
+    http.upload<PluginItem>('/api/v1/admin/plugins/install/upload', formData),
+  installPluginUrl: (payload: { url: string; sha256?: string; enable?: boolean }) =>
+    http.post<PluginItem>('/api/v1/admin/plugins/install/url', payload),
+  installPluginRemote: (payload: { endpoint_url: string; auth_token?: string; enable?: boolean }) =>
+    http.post<PluginItem>('/api/v1/admin/plugins/install/remote', payload),
+  enablePlugin: (id: string) =>
+    http.post<PluginItem>(`/api/v1/admin/plugins/${encodeURIComponent(id)}/enable`),
+  disablePlugin: (id: string) =>
+    http.post<PluginItem>(`/api/v1/admin/plugins/${encodeURIComponent(id)}/disable`),
+  reloadPlugin: (id: string) =>
+    http.post<PluginItem>(`/api/v1/admin/plugins/${encodeURIComponent(id)}/reload`),
+  updatePluginConfig: (id: string, config: Record<string, unknown>) =>
+    http.put<PluginItem>(`/api/v1/admin/plugins/${encodeURIComponent(id)}/config`, { config }),
+  getPluginLogs: (id: string) =>
+    http.get<PluginLogsResponse>(`/api/v1/admin/plugins/${encodeURIComponent(id)}/logs`),
+  uninstallPlugin: (id: string) =>
+    http.delete<{ deleted: boolean; id: string }>(`/api/v1/admin/plugins/${encodeURIComponent(id)}`),
+  listPluginStore: (refresh = false) =>
+    http.get<PluginStoreResponse>('/api/v1/admin/plugin-store', refresh ? { refresh: 1 } : undefined),
+  installStorePlugin: (id: string) =>
+    http.post<PluginItem>(`/api/v1/admin/plugin-store/${encodeURIComponent(id)}/install`),
 }

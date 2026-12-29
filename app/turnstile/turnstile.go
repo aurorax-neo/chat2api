@@ -36,14 +36,17 @@ type regMapRef struct {
 }
 
 type turnstileSolver struct {
-	profile   turnstileRequirementsProfile
-	regs      map[string]any
-	window    map[string]any
-	done      bool
-	resolved  string
-	rejected  string
-	stepCount int
-	maxSteps  int
+	profile      turnstileRequirementsProfile
+	regs         map[string]any
+	window       map[string]any
+	done         bool
+	resolved     string
+	rejected     string
+	stepCount    int
+	maxSteps     int
+	depth        int
+	maxDepth     int
+	stepOverflow bool
 }
 
 type turnstileRequirementsProfile struct {
@@ -81,6 +84,7 @@ func SolveDX(requirementsToken, dx string) (string, error) {
 	solver := &turnstileSolver{
 		profile:  profile,
 		maxSteps: 50000,
+		maxDepth: 32,
 	}
 	return solver.solve(requirementsToken, dx)
 }
@@ -175,12 +179,16 @@ func parseTurnstileRequirementsProfile(requirementsToken string) (turnstileRequi
 }
 
 func (s *turnstileSolver) solve(requirementsToken, dx string) (string, error) {
+	if s.maxDepth <= 0 {
+		s.maxDepth = 32
+	}
 	s.regs = map[string]any{}
 	s.window = s.buildWindow()
 	s.done = false
 	s.resolved = ""
 	s.rejected = ""
 	s.stepCount = 0
+	s.stepOverflow = false
 	s.initRuntime()
 
 	s.setReg(turnstileSuccessReg, vmFunc(func(args ...any) (any, error) {
@@ -238,6 +246,9 @@ func (s *turnstileSolver) solve(requirementsToken, dx string) (string, error) {
 			err := s.runQueue()
 			s.setReg(turnstileQueueReg, previousQueue)
 			if err != nil {
+				if s.stepOverflow {
+					return nil, err
+				}
 				return err.Error(), nil
 			}
 			return s.getReg(returnReg), nil
@@ -257,9 +268,15 @@ func (s *turnstileSolver) solve(requirementsToken, dx string) (string, error) {
 	}
 	s.setReg(turnstileQueueReg, queue)
 	if err := s.runQueue(); err != nil && !s.done {
+		if s.stepOverflow {
+			return "", err
+		}
 		if success, ok := s.getReg(turnstileSuccessReg).(vmFunc); ok {
 			_, _ = success(fmt.Sprintf("%d: %v", s.stepCount, err))
 		}
+	}
+	if s.stepOverflow {
+		return "", fmt.Errorf("turnstile vm execution budget exceeded after %d steps", s.stepCount)
 	}
 	if s.rejected != "" {
 		return "", errors.New(s.rejected)
@@ -275,7 +292,33 @@ func (s *turnstileSolver) initRuntime() {
 		if len(args) == 0 {
 			return nil, nil
 		}
-		value, err := SolveDX(s.jsToString(s.getReg(turnstileKeyReg)), s.jsToString(args[0]))
+		rem := s.maxSteps - s.stepCount
+		if rem <= 0 || s.depth+1 > s.maxDepth {
+			s.stepOverflow = true
+			s.done = true
+			return nil, fmt.Errorf("turnstile vm nested budget exhausted")
+		}
+		reqTok := s.jsToString(s.getReg(turnstileKeyReg))
+		profile, err := parseTurnstileRequirementsProfile(reqTok)
+		if err != nil {
+			return nil, err
+		}
+		child := &turnstileSolver{
+			profile:  profile,
+			maxSteps: rem,
+			depth:    s.depth,
+			maxDepth: s.maxDepth,
+		}
+		value, err := child.solve(reqTok, s.jsToString(args[0]))
+		s.stepCount += child.stepCount
+		if child.stepOverflow || s.stepCount > s.maxSteps {
+			s.stepOverflow = true
+			s.done = true
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("turnstile vm step overflow")
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -465,6 +508,9 @@ func (s *turnstileSolver) initRuntime() {
 		err := s.runQueue()
 		s.setReg(turnstileQueueReg, previousQueue)
 		if err != nil {
+			if s.stepOverflow {
+				return nil, err
+			}
 			s.setReg(args[0], err.Error())
 		}
 		return nil, nil
@@ -1230,6 +1276,13 @@ func splitVersionMajor(version string) string {
 }
 
 func (s *turnstileSolver) runQueue() error {
+	s.depth++
+	defer func() { s.depth-- }()
+	if s.maxDepth > 0 && s.depth > s.maxDepth {
+		s.stepOverflow = true
+		s.done = true
+		return fmt.Errorf("turnstile vm call depth overflow (%d)", s.maxDepth)
+	}
 	for !s.done {
 		queue, ok := s.getReg(turnstileQueueReg).([]any)
 		if !ok || len(queue) == 0 {
@@ -1240,16 +1293,18 @@ func (s *turnstileSolver) runQueue() error {
 		if !ok || len(ins) == 0 {
 			continue
 		}
+		s.stepCount++
+		if s.stepCount > s.maxSteps {
+			s.stepOverflow = true
+			s.done = true
+			return fmt.Errorf("turnstile vm step overflow")
+		}
 		fn, ok := s.getReg(ins[0]).(vmFunc)
 		if !ok {
 			return fmt.Errorf("vm opcode not callable: %v", ins[0])
 		}
 		if _, err := fn(ins[1:]...); err != nil {
 			return err
-		}
-		s.stepCount++
-		if s.stepCount > s.maxSteps {
-			return fmt.Errorf("turnstile vm step overflow")
 		}
 	}
 	return nil
@@ -1331,7 +1386,16 @@ func (s *turnstileSolver) valuesEqual(left, right any) bool {
 	}
 }
 
+const maxTurnstileStringifyDepth = 32
+
 func (s *turnstileSolver) jsToString(value any) string {
+	return s.jsToStringDepth(value, 0)
+}
+
+func (s *turnstileSolver) jsToStringDepth(value any, depth int) string {
+	if depth > maxTurnstileStringifyDepth {
+		return "[object Object]"
+	}
 	switch v := value.(type) {
 	case nil:
 		return "undefined"
@@ -1363,7 +1427,11 @@ func (s *turnstileSolver) jsToString(value any) string {
 	case []any:
 		parts := make([]string, 0, len(v))
 		for _, item := range v {
-			parts = append(parts, s.jsToStringArrayItem(item))
+			if item == nil {
+				parts = append(parts, "")
+			} else {
+				parts = append(parts, s.jsToStringDepth(item, depth+1))
+			}
 		}
 		return strings.Join(parts, ",")
 	case map[string]any:
@@ -1374,13 +1442,6 @@ func (s *turnstileSolver) jsToString(value any) string {
 	default:
 		return fmt.Sprintf("%v", v)
 	}
-}
-
-func (s *turnstileSolver) jsToStringArrayItem(value any) string {
-	if value == nil {
-		return ""
-	}
-	return s.jsToString(value)
 }
 
 func (s *turnstileSolver) jsGetProp(obj any, prop any) any {
@@ -1576,6 +1637,13 @@ func isInternalMetaKey(key string) bool {
 }
 
 func jsJSONStringify(value any) (string, error) {
+	return jsJSONStringifyDepth(value, 0)
+}
+
+func jsJSONStringifyDepth(value any, depth int) (string, error) {
+	if depth > maxTurnstileStringifyDepth {
+		return "", fmt.Errorf("turnstile json stringify depth exceeded (%d)", maxTurnstileStringifyDepth)
+	}
 	switch v := value.(type) {
 	case nil:
 		return "null", nil
@@ -1600,7 +1668,7 @@ func jsJSONStringify(value any) (string, error) {
 	case []any:
 		parts := make([]string, 0, len(v))
 		for _, item := range v {
-			body, err := jsJSONStringify(item)
+			body, err := jsJSONStringifyDepth(item, depth+1)
 			if err != nil {
 				return "", err
 			}
@@ -1610,7 +1678,7 @@ func jsJSONStringify(value any) (string, error) {
 	case []string:
 		parts := make([]string, 0, len(v))
 		for _, item := range v {
-			body, err := jsJSONStringify(item)
+			body, err := jsJSONStringifyDepth(item, depth+1)
 			if err != nil {
 				return "", err
 			}
@@ -1624,7 +1692,7 @@ func jsJSONStringify(value any) (string, error) {
 			if isInternalMetaKey(key) {
 				continue
 			}
-			body, err := jsJSONStringify(v[key])
+			body, err := jsJSONStringifyDepth(v[key], depth+1)
 			if err != nil {
 				return "", err
 			}

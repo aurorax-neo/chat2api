@@ -2,6 +2,7 @@ package common
 
 import (
 	"chat2api/app/constant"
+	"sync/atomic"
 
 	"github.com/bogdanfinn/tls-client/profiles"
 )
@@ -15,11 +16,15 @@ const ClientBuildNumber = "7823760"
 var (
 	clientProfile   = profiles.Chrome_154
 	ua              = FixedUserAgent
-	updateThreshold = constant.ReTry
+	updateThreshold atomic.Int64
 )
 
+func init() {
+	updateThreshold.Store(int64(constant.ReTry))
+}
+
 func SubUpdateThreshold() {
-	updateThreshold--
+	updateThreshold.Add(-1)
 }
 
 // GetClientProfile 固定桌面 Chrome TLS 画像，避免与 UA/sec-ch-ua 互相打架。

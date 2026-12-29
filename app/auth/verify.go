@@ -37,13 +37,13 @@ func GenerateAndSendVerifyCode(st *store.Store, email, purpose string) (int, err
 		return 0, err
 	}
 	email = cleanEmail
-	if last := st.LastVerifyCodeTime(email, purpose); !last.IsZero() {
-		if elapsed := time.Since(last); elapsed < verifyCodeCooldown {
-			rem := int((verifyCodeCooldown - elapsed).Seconds()) + 1
-			return rem, fmt.Errorf("please wait %d seconds before requesting another code", rem)
-		}
-	}
 	code := generateSixDigitCode()
+	codeHash := hashVerifyCode(code)
+	cd, slotErr := st.TryAcquireVerifyCodeSlot(email, purpose, codeHash, verifyCodeCooldown, time.Now().Add(verifyCodeTTL))
+	if slotErr != nil {
+		return cd, slotErr
+	}
+
 	cfg := st.GetSystemSettings()
 	siteName := cfg.SiteName
 	if strings.TrimSpace(siteName) == "" {
@@ -56,12 +56,10 @@ func GenerateAndSendVerifyCode(st *store.Store, email, purpose string) (int, err
 	}
 	body := fmt.Sprintf("您好，\r\n\r\n您正在 %s 进行%s操作，您的验证码为：\r\n\r\n%s\r\n\r\n验证码 10 分钟内有效，请勿泄露给他人。", siteName, action, code)
 	if err := sendMailFunc(cfg, email, subject, body); err != nil {
+		st.DeleteVerifyCodeByHash(email, purpose, codeHash)
 		return 0, err
 	}
-	if err := st.SaveVerifyCode(email, purpose, hashVerifyCode(code), time.Now().Add(verifyCodeTTL)); err != nil {
-		return 0, err
-	}
-	return int(verifyCodeCooldown.Seconds()), nil
+	return cd, nil
 }
 
 func VerifyAndConsumeCode(st *store.Store, email, purpose, code string) bool {

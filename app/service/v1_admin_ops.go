@@ -39,15 +39,27 @@ func V1AdminDashboardRealtime(c *gin.Context) {
 		"in_flight_requests":    middleware.TotalUserInFlight(),
 		"pool_total":            pool.Size(),
 		"pool_available":        pool.CanUseSize(),
+		"total_accounts":        stats.TotalAccounts,
 		"active_accounts":       stats.ActiveAccounts,
+		"healthy_accounts":      stats.HealthyAccounts,
 		"error_accounts":        stats.ErrorAccounts,
 		"rate_limited_accounts": stats.RateLimitedAccounts,
+		"inactive_accounts":     stats.InactiveAccounts,
 		"active_proxies":        stats.ActiveProxies,
 		"today_requests":        stats.TodayRequests,
 		"today_tokens":          stats.TodayTokens,
 		"today_cost_usd":        stats.TodayCostUSD,
 		"timestamp":             time.Now().Unix(),
 	})
+}
+
+func V1AdminDashboardHealth(c *gin.Context) {
+	st := requireStore(c)
+	if st == nil {
+		return
+	}
+	hours, _ := strconv.Atoi(c.DefaultQuery("hours", "24"))
+	RespSuccess(c, st.DashboardHealth(hours))
 }
 
 func V1AdminDashboardTrend(c *gin.Context) {
@@ -225,31 +237,51 @@ func V1AdminGenerateRedeemCodes(c *gin.Context) {
 	RespSuccess(c, codes)
 }
 
+func sanitizeCSVFormula(s string) string {
+	if s == "" {
+		return ""
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	default:
+		return s
+	}
+}
+
 func V1AdminExportRedeemCodes(c *gin.Context) {
 	st := requireStore(c)
 	if st == nil {
 		return
 	}
 	p := parsePageParams(c)
-	p.Page = 1
 	p.PageSize = 200
-	res := st.ListRedeemCodesPage(p)
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 	_ = w.Write([]string{"id", "code", "type", "value", "group_name", "validity_days", "status", "used_by_email", "notes", "created_at"})
-	for _, rc := range res.Items {
-		_ = w.Write([]string{
-			strconv.FormatInt(rc.ID, 10),
-			rc.Code,
-			rc.Type,
-			strconv.FormatFloat(rc.Value, 'f', 2, 64),
-			rc.GroupName,
-			strconv.Itoa(rc.ValidityDays),
-			rc.Status,
-			rc.UsedByEmail,
-			rc.Notes,
-			rc.CreatedAt.Format(time.RFC3339),
-		})
+	for page := 1; ; page++ {
+		p.Page = page
+		res := st.ListRedeemCodesPage(p)
+		if len(res.Items) == 0 {
+			break
+		}
+		for _, rc := range res.Items {
+			_ = w.Write([]string{
+				strconv.FormatInt(rc.ID, 10),
+				sanitizeCSVFormula(rc.Code),
+				sanitizeCSVFormula(rc.Type),
+				strconv.FormatFloat(rc.Value, 'f', 2, 64),
+				sanitizeCSVFormula(rc.GroupName),
+				strconv.Itoa(rc.ValidityDays),
+				sanitizeCSVFormula(rc.Status),
+				sanitizeCSVFormula(rc.UsedByEmail),
+				sanitizeCSVFormula(rc.Notes),
+				rc.CreatedAt.Format(time.RFC3339),
+			})
+		}
+		if page >= res.Pages || int64(page*p.PageSize) >= res.Total {
+			break
+		}
 	}
 	w.Flush()
 	c.Header("Content-Disposition", `attachment; filename="redeem_codes.csv"`)
@@ -550,13 +582,12 @@ func V1AdminUpdateModeration(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req store.ModerationRuleInput
+	var req store.ModerationRuleUpdate
 	if err := c.ShouldBindJSON(&req); err != nil {
 		RespError(c, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	req.Scope = "request"
-	r, err := st.UpdateModerationRule(id, req)
+	r, err := st.UpdateModerationRulePatch(id, req)
 	if err != nil {
 		RespStoreError(c, err)
 		return
@@ -638,10 +669,21 @@ func V1AdminUpdateSettings(c *gin.Context) {
 		}
 		switch val := v.(type) {
 		case string:
+			if k == "default_balance" || k == "default_concurrency" || k == "default_input_price_per_1m" || k == "default_output_price_per_1m" || k == "image_price_usd" || k == "smtp_port" {
+				parsed, perr := strconv.ParseFloat(strings.TrimSpace(val), 64)
+				if perr != nil || !store.IsFiniteFloat(parsed) || parsed < 0 {
+					RespError(c, http.StatusBadRequest, fmt.Sprintf("invalid numeric value for %s", k))
+					return
+				}
+			}
 			updates[k] = val
 		case bool:
 			updates[k] = strconv.FormatBool(val)
 		case float64:
+			if !store.IsFiniteFloat(val) || val < 0 {
+				RespError(c, http.StatusBadRequest, fmt.Sprintf("invalid numeric value for %s", k))
+				return
+			}
 			if val == float64(int64(val)) && (k == "smtp_port" || k == "default_concurrency") {
 				updates[k] = strconv.FormatInt(int64(val), 10)
 			} else {
@@ -733,5 +775,12 @@ func V1AdminTestSMTP(c *gin.Context) {
 }
 
 func V1AdminGetPlatforms(c *gin.Context) {
-	RespSuccess(c, platform.Descriptors())
+	all := platform.Descriptors()
+	enabled := make([]platform.Descriptor, 0, len(all))
+	for _, d := range all {
+		if d.Enabled {
+			enabled = append(enabled, d)
+		}
+	}
+	RespSuccess(c, enabled)
 }

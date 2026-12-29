@@ -2,6 +2,8 @@ services:
   chat2api:
     container_name: chat2api
     image: ghcr.io/aurorax-neo/chat2api
+    environment:
+      - ENV=prod
     ports:
       - "7846:3040"
     volumes:

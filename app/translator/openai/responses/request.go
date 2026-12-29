@@ -16,6 +16,7 @@ type chatReqPayload struct {
 	FunctionCall        any                      `json:"function_call"`
 	Temperature         *float64                 `json:"temperature"`
 	TopP                *float64                 `json:"top_p"`
+	Stop                any                      `json:"stop"`
 	MaxTokens           *int                     `json:"max_tokens"`
 	MaxCompletionTokens *int                     `json:"max_completion_tokens"`
 	ResponseFormat      map[string]any           `json:"response_format"`
@@ -169,6 +170,9 @@ func ConvertChatCompletionsRequestToResponses(model string, rawJSON []byte, stre
 	}
 	if src.TopP != nil {
 		out["top_p"] = *src.TopP
+	}
+	if src.Stop != nil {
+		out["stop"] = src.Stop
 	}
 	if src.MaxCompletionTokens != nil {
 		out["max_output_tokens"] = *src.MaxCompletionTokens

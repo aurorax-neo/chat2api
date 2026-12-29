@@ -125,17 +125,33 @@ func (p *CiteStreamPipeline) Flush(citeAlts map[string]string) string {
 	return text
 }
 
+// markerExpectsAlt 判断已闭合的 PUA 标记是否需要等待 content_references 下发 alt。
+// entity 卡片与 image_group 等内部标记不会下发 alt，闭合后应立即放行给 ReplaceCiteMarkers 处理，避免卡住流式输出。
+func markerExpectsAlt(marker string) bool {
+	runes := []rune(marker)
+	if len(runes) < 3 {
+		return false
+	}
+	inner := string(runes[1 : len(runes)-1])
+	if strings.HasPrefix(inner, "entity") || strings.HasPrefix(inner, "image_group") {
+		return false
+	}
+	return true
+}
+
 // SplitCiteHold 把待发文本切成 (可立即处理部分, 继续暂存尾部)。
 // 暂存规则:
 //  1. 未闭合的 ... 区间: 从标记起点开始暂存;
-//  2. 已闭合但 alt 未到的标记: 同样暂存(等待后续 alt patch);
-//  3. 暂存量超过 MaxCiteHoldBytes 时整体放行(由 ReplaceCiteMarkers 删除残缺标记)。
+//  2. 已闭合且预期会有 alt 但 alt 未到的标记: 暂存等待后续 alt patch;
+//  3. entity / image_group 等无 alt 标记闭合后直接放行;
+//  4. 暂存量超过 MaxCiteHoldBytes 时强制冲刷前面的已闭合部分，但保留末尾短小的未闭合标记前缀。
 func SplitCiteHold(text string, citeAlts map[string]string) (string, string) {
 	if !strings.ContainsRune(text, '') {
 		return text, ""
 	}
 	runes := []rune(text)
 	holdStart := -1
+	lastUnclosedStart := -1
 	for i := 0; i < len(runes); {
 		if runes[i] != '' {
 			i++
@@ -145,9 +161,16 @@ func SplitCiteHold(text string, citeAlts map[string]string) (string, string) {
 		for j < len(runes) && runes[j] != '' {
 			j++
 		}
-		if j >= len(runes) || citeAlts[string(runes[i:j+1])] == "" {
-			holdStart = i
+		if j >= len(runes) {
+			lastUnclosedStart = i
+			if holdStart < 0 {
+				holdStart = i
+			}
 			break
+		}
+		marker := string(runes[i : j+1])
+		if citeAlts[marker] == "" && markerExpectsAlt(marker) && holdStart < 0 {
+			holdStart = i
 		}
 		i = j + 1
 	}
@@ -156,6 +179,12 @@ func SplitCiteHold(text string, citeAlts map[string]string) (string, string) {
 	}
 	headBytes := len(string(runes[:holdStart]))
 	if len(text)-headBytes > MaxCiteHoldBytes {
+		if lastUnclosedStart >= 0 {
+			unclosedTail := string(runes[lastUnclosedStart:])
+			if len(unclosedTail) <= MaxCiteHoldBytes {
+				return string(runes[:lastUnclosedStart]), unclosedTail
+			}
+		}
 		return text, ""
 	}
 	return string(runes[:holdStart]), string(runes[holdStart:])

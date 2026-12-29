@@ -3,6 +3,7 @@ package chatgpt_backend
 import (
 	"chat2api/app/common"
 	"chat2api/app/conf"
+	"chat2api/app/token_pool"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -37,19 +38,39 @@ type ThinkingEffortDef struct {
 
 // FetchUpstreamModels 使用账号池中的 access token 请求 /backend-api/models（无需 sentinel 流程）。
 func FetchUpstreamModels() ([]UpstreamModel, error) {
-	token, err := resolvePoolToken(context.Background())
+	return FetchUpstreamModelsWithContext(context.Background())
+}
+
+// FetchUpstreamModelsWithContext 按请求上下文中的分组（GroupID）从账号池选号拉取 /backend-api/models。
+func FetchUpstreamModelsWithContext(ctx context.Context) ([]UpstreamModel, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	token, err := resolvePoolToken(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if token == nil || strings.TrimSpace(token.Token) == "" {
 		return nil, fmt.Errorf("access token pool is empty")
 	}
+	return fetchUpstreamModelsWithAuth(token.Token, strings.TrimSpace(token.Proxy), token)
+}
+
+// FetchUpstreamModelsWithToken 使用调用方直传的 access token 请求 /backend-api/models，绝不借用服务端账号池凭证。
+func FetchUpstreamModelsWithToken(bearerToken string) ([]UpstreamModel, error) {
+	if strings.TrimSpace(bearerToken) == "" {
+		return nil, fmt.Errorf("missing bearer token")
+	}
+	return fetchUpstreamModelsWithAuth(bearerToken, "", nil)
+}
+
+func fetchUpstreamModelsWithAuth(rawToken string, accountProxy string, meta *token_pool.AccessToken) ([]UpstreamModel, error) {
 	appConf := conf.GetApp()
 	baseURL := strings.TrimRight(strings.TrimSpace(appConf.ChatGPTBaseUrl), "/")
 	if baseURL == "" {
 		baseURL = "https://chatgpt.com"
 	}
-	proxy := strings.TrimSpace(token.Proxy)
+	proxy := strings.TrimSpace(accountProxy)
 	if proxy == "" {
 		proxy = strings.TrimSpace(appConf.Proxy)
 	}
@@ -62,7 +83,7 @@ func FetchUpstreamModels() ([]UpstreamModel, error) {
 			return nil, err
 		}
 	}
-	authHeader := token.Token
+	authHeader := strings.TrimSpace(rawToken)
 	if !strings.HasPrefix(authHeader, "Bearer ") {
 		authHeader = "Bearer " + authHeader
 	}
@@ -71,12 +92,16 @@ func FetchUpstreamModels() ([]UpstreamModel, error) {
 		HTTP:      httpClient,
 		Auth:      &chatRequirements{},
 		BaseURL:   baseURL,
+		ProxyURL:  proxy,
 		UserAgent: common.GetUa(),
 		DeviceID:  deviceID,
 		SessionID: sessionID,
 		AccAuth:   authHeader,
 	}
-	applyAccountMeta(c, token)
+	if meta != nil {
+		applyAccountMeta(c, meta)
+	}
+	c.HTTP = trackHTTPClientForOrigin(c.HTTP, cookieBucketKey(c.StoreAccountID, c.DeviceID, c.ProxyURL), baseURL)
 
 	path := "/backend-api/models"
 	query := url.Values{}

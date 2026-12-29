@@ -8,7 +8,18 @@ import (
 	"testing"
 )
 
+func TestProbeAccountWithOptions_BlocksLoopbackByDefault(t *testing.T) {
+	t.Setenv("CHAT2API_ALLOW_PRIVATE_URLS", "")
+	ok, err := ProbeAccountWithOptions("tok-probe-test", ProbeOptions{
+		BaseURL: "http://127.0.0.1:8080",
+	})
+	if ok || err == nil || !strings.Contains(strings.ToLower(err.Error()), "blocked") {
+		t.Fatalf("expected SSRF block on loopback BaseURL by default, got ok=%v err=%v", ok, err)
+	}
+}
+
 func TestProbeAccountWithOptions_BrowserHeadersAndModelsEndpoint(t *testing.T) {
+	t.Setenv("CHAT2API_ALLOW_PRIVATE_URLS", "true")
 	var capturedPath, capturedQuery string
 	var capturedHeaders http.Header
 	var capturedCookies []*http.Cookie
@@ -63,6 +74,7 @@ func TestProbeAccountWithOptions_BrowserHeadersAndModelsEndpoint(t *testing.T) {
 }
 
 func TestProbeAccountWithOptions_ParsesRevokedErrorBody(t *testing.T) {
+	t.Setenv("CHAT2API_ALLOW_PRIVATE_URLS", "true")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)

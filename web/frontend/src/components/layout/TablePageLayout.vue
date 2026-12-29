@@ -1,24 +1,26 @@
 <template>
   <div class="space-y-5">
-    <!-- Top title & actions -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-bold tracking-tight text-gray-900 dark:text-white">{{ title }}</h1>
-        <p v-if="subtitle" class="mt-0.5 text-sm text-gray-500 dark:text-dark-400">{{ subtitle }}</p>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
+    <PageHeader
+      :title="title"
+      :description="description || subtitle"
+      :refreshing="refreshing"
+      :show-refresh="showRefresh"
+      @refresh="emit('refresh')"
+    >
+      <template v-if="$slots['title-adornment']" #title-adornment>
+        <slot name="title-adornment" />
+      </template>
+      <template #actions>
         <slot name="actions" />
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
-    <!-- Optional stats slot -->
     <slot name="stats" />
 
-    <!-- Main card -->
     <div class="card overflow-hidden">
       <div
         v-if="$slots.filters"
-        class="filter-bar flex flex-wrap items-center gap-3 border-b border-gray-100 bg-gray-50/50 px-5 py-3.5 dark:border-dark-800 dark:bg-dark-800/30"
+        class="toolbar border-b border-border bg-muted/25 px-4 py-3 sm:px-5"
       >
         <slot name="filters" />
       </div>
@@ -31,8 +33,18 @@
 </template>
 
 <script setup lang="ts">
-defineProps<{
-  title: string
-  subtitle?: string
-}>()
+import PageHeader from '@/components/ui/PageHeader.vue'
+
+withDefaults(
+  defineProps<{
+    title: string
+    subtitle?: string
+    description?: string
+    refreshing?: boolean
+    showRefresh?: boolean
+  }>(),
+  { refreshing: false, showRefresh: false },
+)
+
+const emit = defineEmits<{ refresh: [] }>()
 </script>

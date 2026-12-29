@@ -235,21 +235,27 @@ func (s *Store) UpdateAPIKey(id int64, upd APIKeyUpdate) (*APIKey, error) {
 	} else if upd.ExpiresAt != nil {
 		k.ExpiresAt = upd.ExpiresAt
 	}
+	resetQuota := 0
+	resetTokens := 0
 	if upd.ResetQuota != nil && *upd.ResetQuota {
-		k.QuotaUsed = 0
+		resetQuota = 1
 	}
 	if upd.ResetUsage != nil && *upd.ResetUsage {
-		k.UsedTokens = 0
-		k.QuotaUsed = 0
+		resetQuota = 1
+		resetTokens = 1
 	}
 	var exp int64
 	if k.ExpiresAt != nil {
 		exp = k.ExpiresAt.Unix()
 	}
 	if _, err := s.db.Exec(
-		`UPDATE api_keys SET group_id=?, name=?, status=?, ip_whitelist=?, ip_blacklist=?, quota=?, quota_used=?, quota_tokens=?, used_tokens=?, rate_limit_5h=?, rate_limit_1d=?, rate_limit_7d=?, expires_at=?, updated_at=? WHERE id=?`,
+		`UPDATE api_keys SET group_id=?, name=?, status=?, ip_whitelist=?, ip_blacklist=?, quota=?,
+		 quota_used = CASE WHEN ? = 1 THEN 0 ELSE quota_used END,
+		 quota_tokens=?,
+		 used_tokens = CASE WHEN ? = 1 THEN 0 ELSE used_tokens END,
+		 rate_limit_5h=?, rate_limit_1d=?, rate_limit_7d=?, expires_at=?, updated_at=? WHERE id=?`,
 		k.GroupID, k.Name, k.Status, mustJSON(k.IPWhitelist), mustJSON(k.IPBlacklist),
-		k.Quota, k.QuotaUsed, k.QuotaTokens, k.UsedTokens, k.RateLimit5h, k.RateLimit1d, k.RateLimit7d,
+		k.Quota, resetQuota, k.QuotaTokens, resetTokens, k.RateLimit5h, k.RateLimit1d, k.RateLimit7d,
 		exp, time.Now().Unix(), id,
 	); err != nil {
 		return nil, err

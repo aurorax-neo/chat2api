@@ -27,10 +27,19 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /app/chat2api ./
 # Stage 3: Minimal runtime image
 FROM alpine:latest
 
-RUN apk add --no-cache ca-certificates tzdata
+ENV ENV=prod
+
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -g 10001 -S chat2api \
+    && adduser -u 10001 -S -G chat2api chat2api \
+    && mkdir -p /app/conf /app/logs \
+    && chown -R chat2api:chat2api /app
 
 WORKDIR /app
-COPY --from=builder /app/chat2api /app/chat2api
+COPY --from=builder --chown=chat2api:chat2api /app/chat2api /app/chat2api
+COPY --chown=chat2api:chat2api version.txt /app/version.txt
+
+USER chat2api
 
 EXPOSE 3040
 CMD [ "/app/chat2api" ]

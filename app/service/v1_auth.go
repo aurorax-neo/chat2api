@@ -95,8 +95,8 @@ func V1AuthRegister(c *gin.Context) {
 		RespError(c, http.StatusBadRequest, "valid email is required")
 		return
 	}
-	if len(req.Password) < 6 {
-		RespError(c, http.StatusBadRequest, "password must be at least 6 characters")
+	if len(req.Password) < 6 || len(req.Password) > 72 {
+		RespError(c, http.StatusBadRequest, "password must be between 6 and 72 bytes")
 		return
 	}
 	if !emailMatchesSuffixWhitelist(email, cfg.RegistrationEmailSuffixWhitelist) {
@@ -126,17 +126,16 @@ func V1AuthRegister(c *gin.Context) {
 			return
 		}
 	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		RespError(c, http.StatusBadRequest, "invalid password")
+		return
+	}
 	if cfg.EmailVerifyEnabled {
 		if !auth.VerifyAndConsumeCode(st, email, "register", req.VerifyCode) {
 			RespError(c, http.StatusBadRequest, "invalid or expired verification code")
 			return
 		}
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		RespError(c, http.StatusInternalServerError, "failed to hash password")
-		return
 	}
 	username := strings.TrimSpace(req.Username)
 	if username == "" {
@@ -324,9 +323,11 @@ func V1AuthSendVerifyCode(c *gin.Context) {
 			RespError(c, http.StatusForbidden, "password reset is disabled")
 			return
 		}
-		// 防止通过 reset_password 探测邮箱是否存在或滥发邮件
+		// 异步发送重置验证码以消除已注册/未注册邮箱的响应时序侧信道
 		if st.FindUserByEmail(cleanEmail) != nil {
-			_, _ = auth.GenerateAndSendVerifyCode(st, cleanEmail, purpose)
+			go func(target string) {
+				_, _ = auth.GenerateAndSendVerifyCode(st, target, "reset_password")
+			}(cleanEmail)
 		}
 		RespSuccess(c, gin.H{"message": "if the email is registered, a verification code has been sent", "countdown": 60})
 		return
@@ -334,6 +335,14 @@ func V1AuthSendVerifyCode(c *gin.Context) {
 	purpose = "register"
 	if !cfg.RegistrationEnabled || !cfg.EmailVerifyEnabled {
 		RespError(c, http.StatusForbidden, "email verification is not enabled")
+		return
+	}
+	if !emailMatchesSuffixWhitelist(cleanEmail, cfg.RegistrationEmailSuffixWhitelist) {
+		RespError(c, http.StatusBadRequest, "email domain is not allowed for registration")
+		return
+	}
+	if st.FindUserByEmail(cleanEmail) != nil {
+		RespError(c, http.StatusConflict, "email already registered")
 		return
 	}
 	cd, err := auth.GenerateAndSendVerifyCode(st, cleanEmail, purpose)
@@ -414,8 +423,10 @@ func V1AuthForgotPassword(c *gin.Context) {
 		return
 	}
 	if st.FindUserByEmail(cleanEmail) != nil {
-		// 冷却或发送状态一律静默返回通用成功，防止枚举注册邮箱
-		_, _ = auth.GenerateAndSendVerifyCode(st, cleanEmail, "reset_password")
+		// 异步发信并静默返回通用成功，防止通过响应耗时枚举注册邮箱
+		go func(target string) {
+			_, _ = auth.GenerateAndSendVerifyCode(st, target, "reset_password")
+		}(cleanEmail)
 	}
 	RespSuccess(c, gin.H{"message": "if the email is registered, a verification code has been sent"})
 }
@@ -425,17 +436,29 @@ func V1AuthResetPassword(c *gin.Context) {
 	if st == nil {
 		return
 	}
-	if !st.GetSystemSettings().PasswordResetEnabled {
+	cfg := st.GetSystemSettings()
+	if !cfg.PasswordResetEnabled {
 		RespError(c, http.StatusForbidden, "password reset is disabled")
 		return
 	}
 	var req struct {
-		Email       string `json:"email"`
-		VerifyCode  string `json:"verify_code"`
-		NewPassword string `json:"new_password"`
+		Email          string `json:"email"`
+		VerifyCode     string `json:"verify_code"`
+		NewPassword    string `json:"new_password"`
+		TurnstileToken string `json:"turnstile_token"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		RespError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if cfg.TurnstileEnabled {
+		if err := auth.VerifyTurnstile(c.Request.Context(), cfg.TurnstileSecretKey, req.TurnstileToken, c.ClientIP()); err != nil {
+			RespError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if len(req.NewPassword) < 6 || len(req.NewPassword) > 72 {
+		RespError(c, http.StatusBadRequest, "password must be between 6 and 72 bytes")
 		return
 	}
 	if !auth.VerifyAndConsumeCode(st, req.Email, "reset_password", req.VerifyCode) {

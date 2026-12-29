@@ -170,6 +170,7 @@ func TestAdminImportAccountsEndpointAndDedupe(t *testing.T) {
 }
 
 func TestAdminRefreshAccountViaSessionToken(t *testing.T) {
+	t.Setenv("CHAT2API_ALLOW_PRIVATE_URLS", "true")
 	r, st, token := setupAdminTestRouter(t)
 
 	freshExp := time.Now().Add(72 * time.Hour).Unix()
@@ -212,6 +213,7 @@ func TestAdminRefreshAccountViaSessionToken(t *testing.T) {
 }
 
 func TestAdminRefreshAccountViaSessionDetectsRefreshAccessTokenError(t *testing.T) {
+	t.Setenv("CHAT2API_ALLOW_PRIVATE_URLS", "true")
 	r, st, token := setupAdminTestRouter(t)
 
 	var gotRefreshParam string
@@ -255,6 +257,7 @@ func TestAdminRefreshAccountViaSessionDetectsRefreshAccessTokenError(t *testing.
 }
 
 func TestAdminTestAccount_AutoRefreshesSessionOn401(t *testing.T) {
+	t.Setenv("CHAT2API_ALLOW_PRIVATE_URLS", "true")
 	r, st, token := setupAdminTestRouter(t)
 
 	freshExp := time.Now().Add(48 * time.Hour).Unix()

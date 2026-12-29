@@ -4,9 +4,14 @@ import (
 	"bufio"
 	"chat2api/app/chatgpt_backend"
 	"chat2api/app/common"
+	"chat2api/app/platform"
+	"chat2api/app/store"
+	"chat2api/app/token_pool"
 	"chat2api/app/types/chat"
 	"chat2api/app/types/completions"
 	"chat2api/app/types/responses"
+	"chat2api/pkg/logx"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -53,6 +58,31 @@ type ImagesRespItem struct {
 	RevisedPrompt string `json:"revised_prompt,omitempty"`
 }
 
+func guardImageRequest(c *gin.Context, model, prompt string) (string, bool) {
+	if !checkModelAllowed(c, model) {
+		return prompt, false
+	}
+	if st := store.Get(); st != nil {
+		dec := st.ModerateRequest(prompt)
+		if dec.Blocked {
+			common.ErrorResponse(c, http.StatusBadRequest, "content blocked by moderation policy: "+dec.Rule, nil)
+			return prompt, false
+		}
+		if dec.Action == "mask" && dec.Text != prompt {
+			prompt = dec.Text
+		}
+	}
+	kind, _, ok := resolveActivePlatformAdapter(c)
+	if !ok {
+		return prompt, false
+	}
+	if kind != platform.ChatGPT {
+		common.ErrorResponse(c, http.StatusNotImplemented, fmt.Sprintf("platform %q does not support /v1/images endpoints", kind), nil)
+		return prompt, false
+	}
+	return prompt, true
+}
+
 func ImagesGenerations(c *gin.Context) {
 	start := time.Now()
 	req := &ImagesGenerationsRequest{}
@@ -64,6 +94,11 @@ func ImagesGenerations(c *gin.Context) {
 		common.ErrorResponse(c, http.StatusBadRequest, "prompt is required", nil)
 		return
 	}
+	moderatedPrompt, ok := guardImageRequest(c, req.Model, req.Prompt)
+	if !ok {
+		return
+	}
+	req.Prompt = moderatedPrompt
 	result, err := runOpenAIImages(c, req.Prompt, nil, imageOptions{
 		Model:          req.Model,
 		N:              req.N,
@@ -72,7 +107,10 @@ func ImagesGenerations(c *gin.Context) {
 		ResponseFormat: req.ResponseFormat,
 	})
 	if err != nil {
-		common.ErrorResponse(c, upstreamErrorStatus(err), "image generation failed", err.Error())
+		logx.WithContext(c.Request.Context()).Warnf("image generation failed: %v", err)
+		status := upstreamErrorStatus(err)
+		recordGatewayUsage(c, req.Model, "/v1/images/generations", false, 0, 0, 0, 0, time.Since(start).Milliseconds(), status)
+		common.ErrorResponse(c, status, "image generation failed", sanitizeClientUpstreamError(err))
 		return
 	}
 	count := len(result.Data)
@@ -103,6 +141,11 @@ func ImagesEdits(c *gin.Context) {
 		common.ErrorResponse(c, http.StatusBadRequest, "prompt is required", nil)
 		return
 	}
+	moderatedPrompt, ok := guardImageRequest(c, req.Model, req.Prompt)
+	if !ok {
+		return
+	}
+	req.Prompt = moderatedPrompt
 	result, err := runOpenAIImages(c, req.Prompt, images, imageOptions{
 		Model:          req.Model,
 		N:              req.N,
@@ -111,7 +154,10 @@ func ImagesEdits(c *gin.Context) {
 		ResponseFormat: req.ResponseFormat,
 	})
 	if err != nil {
-		common.ErrorResponse(c, upstreamErrorStatus(err), "image edit failed", err.Error())
+		logx.WithContext(c.Request.Context()).Warnf("image edit failed: %v", err)
+		status := upstreamErrorStatus(err)
+		recordGatewayUsage(c, req.Model, "/v1/images/edits", false, 0, 0, 0, 0, time.Since(start).Milliseconds(), status)
+		common.ErrorResponse(c, status, "image edit failed", sanitizeClientUpstreamError(err))
 		return
 	}
 	count := len(result.Data)
@@ -143,6 +189,11 @@ func handleMultipartImagesEdits(c *gin.Context) {
 		return
 	}
 	model := c.PostForm("model")
+	moderatedPrompt, ok := guardImageRequest(c, model, prompt)
+	if !ok {
+		return
+	}
+	prompt = moderatedPrompt
 	result, err := runOpenAIImages(c, prompt, images, imageOptions{
 		Model:          model,
 		N:              intFromString(c.PostForm("n")),
@@ -151,7 +202,10 @@ func handleMultipartImagesEdits(c *gin.Context) {
 		ResponseFormat: c.PostForm("response_format"),
 	})
 	if err != nil {
-		common.ErrorResponse(c, upstreamErrorStatus(err), "image edit failed", err.Error())
+		logx.WithContext(c.Request.Context()).Warnf("multipart image edit failed: %v", err)
+		status := upstreamErrorStatus(err)
+		recordGatewayUsage(c, model, "/v1/images/edits", false, 0, 0, 0, 0, time.Since(start).Milliseconds(), status)
+		common.ErrorResponse(c, status, "image edit failed", sanitizeClientUpstreamError(err))
 		return
 	}
 	count := len(result.Data)
@@ -219,10 +273,9 @@ func collectConversationImageResponse(c *gin.Context, prompt string, images []st
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		return nil, fmt.Errorf("upstream returned status %d: %s (token=%s)", resp.StatusCode, string(body), maskUpstreamToken(backend.AccAuth))
+		return nil, handleImageUpstreamHTTPError(c, resp, backend)
 	}
-	return collectConversationImageFromSSE(resp.Body, nil)
+	return collectConversationImageFromSSE(c.Request.Context(), resp.Body, backend)
 }
 
 func collectAuroraConversationImageResponse(c *gin.Context, prompt string, tool responses.Tool) (map[string]interface{}, error) {
@@ -238,10 +291,52 @@ func collectAuroraConversationImageResponse(c *gin.Context, prompt string, tool 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		return nil, fmt.Errorf("upstream returned status %d: %s (token=%s)", resp.StatusCode, string(body), maskUpstreamToken(backend.AccAuth))
+		return nil, handleImageUpstreamHTTPError(c, resp, backend)
 	}
-	return collectConversationImageFromSSE(resp.Body, backend)
+	return collectConversationImageFromSSE(c.Request.Context(), resp.Body, backend)
+}
+
+func handleImageUpstreamHTTPError(c *gin.Context, resp *http.Response, backend *chatgpt_backend.Client) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	var accID int64
+	var accAuth string
+	if backend != nil {
+		accID = backend.StoreAccountID
+		accAuth = backend.AccAuth
+	}
+	logx.WithContext(c.Request.Context()).Warnf(
+		"image upstream returned status %d (account_id=%d token=%s): %s",
+		resp.StatusCode, accID, maskUpstreamToken(accAuth), truncateLogBody(body),
+	)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		canUseAt := rateLimitCanUseAt(resp, body)
+		cooldownBackendAccount(accAuth, accID, canUseAt)
+		return &upstreamStatusError{
+			status:    http.StatusTooManyRequests,
+			clientMsg: "upstream rate limit exceeded",
+		}
+	}
+	return &upstreamStatusError{
+		status:    resp.StatusCode,
+		clientMsg: fmt.Sprintf("upstream returned status %d", resp.StatusCode),
+	}
+}
+
+func cooldownBackendAccount(accessToken string, storeAccountID int64, canUseAt int64) {
+	pool := token_pool.GetAccessTokenPool()
+	if storeAccountID > 0 {
+		pool.SetCanUseAtByStoreAccountID(storeAccountID, accessToken, canUseAt)
+		if st := store.Get(); st != nil {
+			st.SetAccountRateLimit(storeAccountID, canUseAt)
+		}
+		return
+	}
+	pool.SetCanUseAt(accessToken, canUseAt)
+	if meta := pool.FindByToken(accessToken); meta != nil && meta.StoreAccountID > 0 {
+		if st := store.Get(); st != nil {
+			st.SetAccountRateLimit(meta.StoreAccountID, canUseAt)
+		}
+	}
 }
 
 func auroraImageMessages(prompt string) []map[string]interface{} {
@@ -302,23 +397,30 @@ func imageChatModel(model string) string {
 	return model
 }
 
-func collectConversationImageFromSSE(body io.Reader, backend *chatgpt_backend.Client) (map[string]interface{}, error) {
+func collectConversationImageFromSSE(ctx context.Context, body io.Reader, backend *chatgpt_backend.Client) (map[string]interface{}, error) {
 	reader := bufio.NewReader(body)
 	var lastMessage string
 	var conversationID string
 	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
+		line, err := readBoundedSSELine(reader, maxGatewaySSELineBytes)
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				break
 			}
 			return nil, err
 		}
-		if !strings.HasPrefix(line, "data: ") {
+		trimmedLine := strings.TrimLeft(line, " \t")
+		if !strings.HasPrefix(trimmedLine, "data:") {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+		payload := strings.TrimSpace(strings.TrimPrefix(trimmedLine, "data:"))
 		if payload == "" || payload == "[DONE]" {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
 		var event map[string]interface{}
@@ -344,8 +446,10 @@ func collectConversationImageFromSSE(body io.Reader, backend *chatgpt_backend.Cl
 		}
 	}
 	if backend != nil && conversationID != "" {
-		if completed, err := pollConversationImageResult(backend, conversationID); err == nil {
+		if completed, err := pollConversationImageResult(ctx, backend, conversationID); err == nil {
 			return completed, nil
+		} else if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 	if lastMessage != "" {
@@ -354,11 +458,24 @@ func collectConversationImageFromSSE(body io.Reader, backend *chatgpt_backend.Cl
 	return nil, fmt.Errorf("upstream completed without generating images")
 }
 
-func pollConversationImageResult(backend *chatgpt_backend.Client, conversationID string) (map[string]interface{}, error) {
+func pollConversationImageResult(ctx context.Context, backend *chatgpt_backend.Client, conversationID string) (map[string]interface{}, error) {
 	var lastErr error
 	for i := 0; i < 45; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if i > 0 {
-			time.Sleep(2 * time.Second)
+			timer := time.NewTimer(2 * time.Second)
+			if ctx != nil {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			} else {
+				<-timer.C
+			}
 		}
 		conversation, err := fetchConversation(backend, conversationID)
 		if err != nil {
@@ -382,8 +499,10 @@ func fetchConversation(backend *chatgpt_backend.Client, conversationID string) (
 	path := "/backend-api/conversation/" + conversationID
 	url := backend.BaseURL + path
 	headers, cookies := backend.Headers(url)
+	delete(headers, "origin")
 	headers.Set("accept", "application/json")
 	headers.Set("content-type", "application/json")
+	headers.Set("x-openai-image-gen-result", "1")
 	resp, err := backend.HTTP.Request(tls_client_httpi.GET, url, headers, cookies, nil)
 	if err != nil {
 		return nil, err
@@ -459,10 +578,17 @@ func maskUpstreamToken(token string) string {
 }
 
 func openAIImageItem(b64 string, revisedPrompt string, responseFormat string) ImagesRespItem {
-	if strings.EqualFold(strings.TrimSpace(responseFormat), "url") {
-		return ImagesRespItem{URL: "data:image/png;base64," + b64, RevisedPrompt: revisedPrompt}
+	val := strings.TrimSpace(b64)
+	if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
+		return ImagesRespItem{URL: val, RevisedPrompt: revisedPrompt}
 	}
-	return ImagesRespItem{B64JSON: b64, RevisedPrompt: revisedPrompt}
+	if strings.EqualFold(strings.TrimSpace(responseFormat), "url") {
+		if strings.HasPrefix(val, "data:image/") {
+			return ImagesRespItem{URL: val, RevisedPrompt: revisedPrompt}
+		}
+		return ImagesRespItem{URL: "data:image/png;base64," + val, RevisedPrompt: revisedPrompt}
+	}
+	return ImagesRespItem{B64JSON: val, RevisedPrompt: revisedPrompt}
 }
 
 func outputFormatFromResponseFormat(responseFormat string) string {
@@ -542,6 +668,8 @@ func collectImageValues(value interface{}, images *[]string) {
 	}
 }
 
+const maxMultipartImageBytes = 20 << 20 // 20 MiB per image
+
 func multipartImageValues(c *gin.Context) ([]string, error) {
 	form := c.Request.MultipartForm
 	if form == nil {
@@ -554,10 +682,13 @@ func multipartImageValues(c *gin.Context) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			data, err := io.ReadAll(file)
+			data, err := io.ReadAll(io.LimitReader(file, maxMultipartImageBytes+1))
 			_ = file.Close()
 			if err != nil {
 				return nil, err
+			}
+			if len(data) > maxMultipartImageBytes {
+				return nil, fmt.Errorf("image exceeds maximum size of 20MB")
 			}
 			if len(data) > 0 {
 				images = append(images, base64.StdEncoding.EncodeToString(data))

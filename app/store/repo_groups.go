@@ -49,13 +49,47 @@ func scanGroup(scanner interface{ Scan(...any) error }) (*Group, error) {
 }
 
 func (s *Store) hydrateGroupCounts(groups []*Group) {
+	if len(groups) == 0 {
+		return
+	}
+	byID := make(map[int64]*Group, len(groups))
 	for _, g := range groups {
-		if g == nil {
-			continue
+		if g != nil {
+			byID[g.ID] = g
 		}
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM account_groups WHERE group_id = ?`, g.ID).Scan(&g.AccountCount)
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM account_groups ag JOIN accounts a ON a.id = ag.account_id WHERE ag.group_id = ? AND a.status = ? AND a.schedulable = 1`, g.ID, StatusActive).Scan(&g.ActiveAccounts)
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM api_keys WHERE group_id = ?`, g.ID).Scan(&g.KeyCount)
+	}
+	if rows, err := s.db.Query(`SELECT group_id, COUNT(*) FROM account_groups GROUP BY group_id`); err == nil {
+		for rows.Next() {
+			var gid, cnt int64
+			if rows.Scan(&gid, &cnt) == nil {
+				if g, ok := byID[gid]; ok {
+					g.AccountCount = cnt
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+	if rows, err := s.db.Query(`SELECT ag.group_id, COUNT(*) FROM account_groups ag JOIN accounts a ON a.id = ag.account_id WHERE a.status = ? AND a.schedulable = 1 GROUP BY ag.group_id`, StatusActive); err == nil {
+		for rows.Next() {
+			var gid, cnt int64
+			if rows.Scan(&gid, &cnt) == nil {
+				if g, ok := byID[gid]; ok {
+					g.ActiveAccounts = cnt
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+	if rows, err := s.db.Query(`SELECT group_id, COUNT(*) FROM api_keys GROUP BY group_id`); err == nil {
+		for rows.Next() {
+			var gid, cnt int64
+			if rows.Scan(&gid, &cnt) == nil {
+				if g, ok := byID[gid]; ok {
+					g.KeyCount = cnt
+				}
+			}
+		}
+		_ = rows.Close()
 	}
 }
 
@@ -88,13 +122,13 @@ func (s *Store) ListGroupsPage(p PageParams) PageResult[*Group] {
 	if err != nil {
 		return NewPageResult([]*Group{}, total, page, pageSize)
 	}
-	defer rows.Close()
 	items := make([]*Group, 0)
 	for rows.Next() {
 		if g, err := scanGroup(rows); err == nil {
 			items = append(items, g)
 		}
 	}
+	_ = rows.Close()
 	s.hydrateGroupCounts(items)
 	return NewPageResult(items, total, page, pageSize)
 }
@@ -104,13 +138,13 @@ func (s *Store) ListAllGroups() []*Group {
 	if err != nil {
 		return []*Group{}
 	}
-	defer rows.Close()
 	items := make([]*Group, 0)
 	for rows.Next() {
 		if g, err := scanGroup(rows); err == nil {
 			items = append(items, g)
 		}
 	}
+	_ = rows.Close()
 	s.hydrateGroupCounts(items)
 	return items
 }
@@ -177,8 +211,16 @@ func (s *Store) CreateGroup(in GroupInput) (*Group, error) {
 	}
 	plat := normalizePlatform(in.Platform)
 	rate := in.RateMultiplier
+	if !IsFiniteFloat(rate) {
+		return nil, fmt.Errorf("%w: rate_multiplier must be a finite number", ErrInvalidInput)
+	}
 	if rate <= 0 {
 		rate = 1.0
+	}
+	for _, lim := range []*float64{in.DailyLimitUSD, in.WeeklyLimitUSD, in.MonthlyLimitUSD} {
+		if lim != nil && (!IsFiniteFloat(*lim) || *lim < 0) {
+			return nil, fmt.Errorf("%w: group spend limit must be a finite number >= 0", ErrInvalidInput)
+		}
 	}
 	subType := strings.ToLower(strings.TrimSpace(in.SubscriptionType))
 	if subType != SubTypeSubscription {
@@ -227,10 +269,29 @@ func (s *Store) UpdateGroup(id int64, upd GroupUpdate) (*Group, error) {
 		g.Description = strings.TrimSpace(*upd.Description)
 	}
 	if upd.Platform != nil && strings.TrimSpace(*upd.Platform) != "" {
-		g.Platform = normalizePlatform(*upd.Platform)
+		nextPlat := normalizePlatform(*upd.Platform)
+		if nextPlat != normalizePlatform(g.Platform) {
+			var mismatch int64
+			_ = s.db.QueryRow(
+				`SELECT COUNT(*) FROM account_groups ag JOIN accounts a ON a.id = ag.account_id WHERE ag.group_id = ? AND a.platform != ?`,
+				g.ID, nextPlat,
+			).Scan(&mismatch)
+			if mismatch > 0 {
+				return nil, fmt.Errorf("%w: cannot change group platform to %s while %d bound account(s) belong to another platform", ErrConflict, nextPlat, mismatch)
+			}
+		}
+		g.Platform = nextPlat
 	}
-	if upd.RateMultiplier != nil && *upd.RateMultiplier > 0 {
+	if upd.RateMultiplier != nil {
+		if !IsFiniteFloat(*upd.RateMultiplier) || *upd.RateMultiplier <= 0 {
+			return nil, fmt.Errorf("%w: rate_multiplier must be a finite number > 0", ErrInvalidInput)
+		}
 		g.RateMultiplier = *upd.RateMultiplier
+	}
+	for _, lim := range []*float64{upd.DailyLimitUSD, upd.WeeklyLimitUSD, upd.MonthlyLimitUSD} {
+		if lim != nil && (!IsFiniteFloat(*lim) || *lim < 0) {
+			return nil, fmt.Errorf("%w: group spend limit must be a finite number >= 0", ErrInvalidInput)
+		}
 	}
 	if upd.IsExclusive != nil {
 		g.IsExclusive = *upd.IsExclusive
@@ -311,27 +372,27 @@ func (s *Store) UpdateGroupSortOrders(orders map[int64]int) error {
 
 // DeleteGroup 删除分组：最后一个活跃分组或仍有绑定的 API Key/有效订阅时返回 ErrConflict。
 func (s *Store) DeleteGroup(id int64) error {
-	g := s.GetGroup(id)
-	if g == nil {
-		return fmt.Errorf("%w: group %d", ErrNotFound, id)
-	}
-	var activeGroups int64
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM groups WHERE status = ?`, StatusActive).Scan(&activeGroups)
-	if g.Status == StatusActive && activeGroups <= 1 {
-		return fmt.Errorf("%w: cannot delete the last active group", ErrConflict)
-	}
-	var keyCount, subCount int64
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM api_keys WHERE group_id = ?`, id).Scan(&keyCount)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE group_id = ? AND status = ?`, id, StatusActive).Scan(&subCount)
-	if keyCount > 0 || subCount > 0 {
-		return fmt.Errorf("%w: group still has %d bound API keys and %d active subscriptions", ErrConflict, keyCount, subCount)
-	}
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var gStatus string
+	if err := tx.QueryRow(`SELECT status FROM groups WHERE id = ?`, id).Scan(&gStatus); err != nil {
+		return fmt.Errorf("%w: group %d", ErrNotFound, id)
+	}
+	var activeGroups int64
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM groups WHERE status = ?`, StatusActive).Scan(&activeGroups)
+	if gStatus == StatusActive && activeGroups <= 1 {
+		return fmt.Errorf("%w: cannot delete the last active group", ErrConflict)
+	}
+	var keyCount, subCount int64
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM api_keys WHERE group_id = ?`, id).Scan(&keyCount)
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE group_id = ? AND status = ?`, id, StatusActive).Scan(&subCount)
+	if keyCount > 0 || subCount > 0 {
+		return fmt.Errorf("%w: group still has %d bound API keys and %d active subscriptions", ErrConflict, keyCount, subCount)
+	}
 	_, _ = tx.Exec(`DELETE FROM account_groups WHERE group_id = ?`, id)
 	if _, err := tx.Exec(`DELETE FROM groups WHERE id = ?`, id); err != nil {
 		return err

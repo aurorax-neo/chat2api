@@ -1,6 +1,7 @@
 package service
 
 import (
+	"chat2api/app/chatgpt_backend"
 	"chat2api/app/common"
 	"chat2api/app/platform"
 	"chat2api/app/platform/chatgpt"
@@ -30,7 +31,7 @@ func listChatGPTPlatformModels(_ context.Context, _ *platform.Credentials) ([]pl
 	for _, m := range upstream {
 		out = append(out, platform.Model{
 			ID:                m.Slug,
-			DisplayName:       m.Title,
+			DisplayName:       modelFullName(m.Slug, m),
 			SupportsReasoning: true,
 		})
 	}
@@ -56,6 +57,7 @@ func executeChatGPTResponses(ctx context.Context, rawResponsesReq []byte, opts p
 		ToolChoice:          completionToolChoiceFromResponses(apiReq.ToolChoice),
 		Temperature:         apiReq.Temperature,
 		TopP:                apiReq.TopP,
+		Stop:                stopParamFromAny(apiReq.Stop),
 		MaxTokens:           apiReq.MaxOutputTokens,
 		MaxCompletionTokens: apiReq.MaxOutputTokens,
 		User:                apiReq.User,
@@ -64,18 +66,24 @@ func executeChatGPTResponses(ctx context.Context, rawResponsesReq []byte, opts p
 		ConversationId:      strings.TrimSpace(apiReq.ConversationID),
 		ParentMessageId:     strings.TrimSpace(apiReq.ParentMessageID),
 	}
+	convScope := tenantAffinityScope(c, "convstate")
 	if strings.TrimSpace(apiReq.PreviousResponseID) != "" {
-		if convID, lastMsgID := convStates.LookupResponse(apiReq.PreviousResponseID); convID != "" && compReq.ConversationId == "" {
+		if convID, lastMsgID := convStates.LookupResponseScoped(convScope, apiReq.PreviousResponseID); convID != "" && compReq.ConversationId == "" {
 			compReq.ConversationId = convID
 			if compReq.ParentMessageId == "" {
 				compReq.ParentMessageId = lastMsgID
 			}
 		}
-		applyResponseCallNames(compReq.Messages, convStates.LookupCallNames(apiReq.PreviousResponseID))
+		applyResponseCallNames(compReq.Messages, convStates.LookupCallNamesScoped(convScope, apiReq.PreviousResponseID))
+	}
+	if compReq.ConversationId != "" && convStates.IsOwnedByOtherTenant(convScope, compReq.ConversationId) {
+		compReq.ConversationId = ""
+		compReq.ParentMessageId = ""
 	}
 	if compReq.ConversationId != "" && compReq.ParentMessageId == "" {
-		compReq.ParentMessageId = convStates.LastMessageID(compReq.ConversationId)
+		compReq.ParentMessageId = convStates.LastMessageIDScoped(convScope, compReq.ConversationId)
 	}
+	hydrateToolNamesFromMessages(compReq.Messages)
 	originalMessages := append([]completions.ApiMessage(nil), compReq.Messages...)
 	autoAffinity := strings.TrimSpace(compReq.ConversationId) == ""
 	affinityScope := "responses"
@@ -85,12 +93,21 @@ func executeChatGPTResponses(ctx context.Context, rawResponsesReq []byte, opts p
 	if cacheKey := strings.TrimSpace(apiReq.PromptCacheKey); cacheKey != "" {
 		affinityScope = "responses:pc:" + cacheKey
 	}
+	affinityScope = tenantAffinityScope(c, affinityScope)
+	var pinnedAccountID int64
 	if autoAffinity {
 		if rec, tail, ok := convAffinity.Lookup(affinityScope, originalMessages); ok {
 			compReq.ConversationId = rec.conversationID
 			compReq.ParentMessageId = rec.lastMessageID
+			pinnedAccountID = rec.accountID
 			compReq.Messages = append([]completions.ApiMessage(nil), originalMessages[tail:]...)
 		}
+	}
+	if pinnedAccountID <= 0 && compReq.ConversationId != "" {
+		pinnedAccountID = convStates.ConversationAccountIDScoped(convScope, compReq.ConversationId)
+	}
+	if pinnedAccountID > 0 && c != nil && c.Request != nil {
+		c.Request = c.Request.WithContext(store.WithPreferredAccountID(c.Request.Context(), pinnedAccountID))
 	}
 	if apiReq.Text != nil && apiReq.Text.Format != nil {
 		compReq.ResponseFormat = &completions.ResponseFormat{
@@ -107,9 +124,29 @@ func executeChatGPTResponses(ctx context.Context, rawResponsesReq []byte, opts p
 	if err := prepareFunctionCallingRequest(compReq); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(compReq.ConversationId) != "" {
+		firstNonAssistant := 0
+		for firstNonAssistant < len(compReq.Messages) && strings.TrimSpace(compReq.Messages[firstNonAssistant].Role) == "assistant" {
+			firstNonAssistant++
+		}
+		if firstNonAssistant > 0 && firstNonAssistant < len(compReq.Messages) {
+			compReq.Messages = compReq.Messages[firstNonAssistant:]
+		}
+	}
 	chatReq := completions.BuildChatRequest(compReq)
 	if chatReq.Model == "" {
 		return nil, fmt.Errorf("model is unsupported")
+	}
+	// 亲和命中时 compReq.Messages 只剩本轮 tail；上游若返回 413 消息过长，需要用完整历史
+	// 重建新会话并压缩。这里预先构造对应完整历史的 chat.Message 列表作为回退素材。
+	if autoAffinity && len(compReq.Messages) < len(originalMessages) {
+		fallbackReq := *compReq
+		fallbackReq.ConversationId = ""
+		fallbackReq.ParentMessageId = "client-created-root"
+		fallbackReq.Messages = append([]completions.ApiMessage(nil), originalMessages...)
+		if fbErr := prepareFunctionCallingRequest(&fallbackReq); fbErr == nil {
+			chatReq.FallbackMessages = completions.BuildChatRequest(&fallbackReq).Messages
+		}
 	}
 	inputTokens := completions.CountMessagesTokens(originalMessages)
 
@@ -127,13 +164,15 @@ func executeChatGPTResponses(ctx context.Context, rawResponsesReq []byte, opts p
 	if result == nil {
 		return nil, nil
 	}
+	accID := gatewayAccountID(c)
 	if autoAffinity {
-		convAffinity.Save(affinityScope, originalMessages, result.ConversationId, result.MessageId)
+		convAffinity.SaveWithAccount(affinityScope, originalMessages, result.ConversationId, result.MessageId, accID)
 	}
-	return buildResponsesFromChatResult(compReq.Model, result, inputTokens), nil
+	convStates.NoteWithAccountScoped(convScope, result.ConversationId, result.MessageId, accID)
+	return buildResponsesFromChatResult(convScope, compReq.Model, result, inputTokens), nil
 }
 
-func buildResponsesFromChatResult(model string, result *chatResult, inputTokens int) *responses.Response {
+func buildResponsesFromChatResult(convScope, model string, result *chatResult, inputTokens int) *responses.Response {
 	responseID := responses.ResponseID()
 	created := time.Now().Unix()
 	output := make([]responses.OutputItem, 0, 3)
@@ -156,7 +195,7 @@ func buildResponsesFromChatResult(model string, result *chatResult, inputTokens 
 	} else {
 		resp = responses.CompletedEvent(responseID, model, created, output).Response
 	}
-	attachResponseConversation(resp, result, inputTokens)
+	attachResponseConversation(convScope, resp, result, inputTokens)
 	return resp
 }
 
@@ -181,32 +220,52 @@ func executeChatGPTResponsesStream(
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if handleResponseError(c, resp, backend.AccAuth) {
+	if handleResponseErrorWithAccount(c, resp, backend.AccAuth, backend.StoreAccountID, apiReq.Model, true) {
 		return nil, nil
 	}
 
 	responseID := responses.ResponseID()
 	created := time.Now().Unix()
 	model := apiReq.Model
+	buildPartialResp := func(res *chatResult, contentFallback, reasoningFallback string) *responses.Response {
+		snap := &chatResult{}
+		if res != nil {
+			*snap = *res
+		}
+		if snap.Content == "" && contentFallback != "" {
+			snap.Content = contentFallback
+		}
+		if snap.Reasoning == "" && reasoningFallback != "" {
+			snap.Reasoning = reasoningFallback
+		}
+		partial := responses.IncompleteEvent(responseID, model, created, "stream_interrupted", nil).Response
+		partial.ConversationID = snap.ConversationId
+		partial.MessageID = snap.MessageId
+		partial.Usage = buildResponseUsage(inputTokens, snap)
+		return partial
+	}
 	if err := emit(responses.CreatedEvent(responseID, model, created)); err != nil {
-		return nil, err
+		return buildPartialResp(nil, "", ""), err
 	}
 	if err := emit(responses.InProgressEvent(responseID, model, created)); err != nil {
-		return nil, err
+		return buildPartialResp(nil, "", ""), err
 	}
 
 	// 策略 1：/v1/responses + tools -> 保留 Codex 拒答重试缓冲模式（ToolStreamBufferAndRetry）
 	if toolMode == platform.ToolStreamBufferAndRetry && completions.HasTools(apiReq) {
-		res, completed, err := streamChatGPTToolsBufferAndRetry(c, apiReq, resp, backend.Release, responseID, model, created, inputTokens, emit)
+		res, completed, err := streamChatGPTToolsBufferAndRetry(c, apiReq, backend, resp, responseID, model, created, inputTokens, emit)
 		if err != nil {
-			return nil, err
+			if completed == nil {
+				completed = buildPartialResp(res, "", "")
+			}
+			return completed, err
 		}
 		if res != nil {
 			if autoAffinity {
-				convAffinity.Save(affinityScope, originalMessages, res.ConversationId, res.MessageId)
+				convAffinity.SaveWithAccount(affinityScope, originalMessages, res.ConversationId, res.MessageId, backend.StoreAccountID)
 			}
 			backend.NoteConversation(res.ConversationId)
-			convStates.Note(res.ConversationId, res.MessageId)
+			convStates.NoteWithAccountScoped(tenantAffinityScope(c, "convstate"), res.ConversationId, res.MessageId, backend.StoreAccountID)
 			backend.AsyncSentinelPing(res.ConversationId, res.MessageId)
 		}
 		return completed, nil
@@ -331,7 +390,7 @@ func executeChatGPTResponsesStream(
 			return emit(responses.Event{EventID: responses.EventID(), Type: "response.output_text.delta", ResponseID: responseID, ItemID: messageItemID, OutputIndex: messageIndex, ContentIndex: 0, Delta: delta})
 		})
 		if streamErr != nil && streamErr != errToolCallsStreamFinished {
-			return nil, streamErr
+			return buildPartialResp(partRes, textBuf.String(), reasoningBuf.String()), streamErr
 		}
 		if partRes == nil {
 			partRes = &chatResult{}
@@ -392,7 +451,7 @@ func executeChatGPTResponsesStream(
 	aggregated.Reasoning = reasoningBuf.String()
 
 	if err := closeReasoningIfNeeded(); err != nil {
-		return nil, err
+		return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 	}
 	output := make([]responses.OutputItem, 0, 4)
 	if reasoningStarted {
@@ -402,19 +461,19 @@ func executeChatGPTResponsesStream(
 	if messageStarted || len(aggregated.ToolCalls) == 0 {
 		if !messageStarted {
 			if err := startMessageIfNeeded(); err != nil {
-				return nil, err
+				return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 			}
 		}
 		if err := emit(responses.Event{EventID: responses.EventID(), Type: "response.output_text.done", ResponseID: responseID, ItemID: messageItemID, OutputIndex: messageIndex, ContentIndex: 0, Text: aggregated.Content}); err != nil {
-			return nil, err
+			return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 		}
 		donePart := responses.ContentPart{Type: "output_text", Text: aggregated.Content, Annotations: []interface{}{}}
 		if err := emit(responses.ContentPartDoneEvent(responseID, messageItemID, messageIndex, 0, donePart)); err != nil {
-			return nil, err
+			return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 		}
 		msgItem := responses.TextOutputItem(messageItemID, aggregated.Content, "completed")
 		if err := emit(responses.Event{EventID: responses.EventID(), Type: "response.output_item.done", ResponseID: responseID, ItemID: messageItemID, OutputIndex: messageIndex, Item: &msgItem}); err != nil {
-			return nil, err
+			return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 		}
 		output = append(output, msgItem)
 		nextOutIdx = messageIndex + 1
@@ -424,17 +483,17 @@ func executeChatGPTResponsesStream(
 		fcID := responses.MessageID()
 		inProg := responses.FunctionCallOutputItem(fcID, tc.ID, tc.Function.Name, "", "in_progress")
 		if err := emit(responses.OutputItemAddedEvent(responseID, outIdx, &inProg)); err != nil {
-			return nil, err
+			return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 		}
 		if err := emit(responses.Event{EventID: responses.EventID(), Type: "response.function_call_arguments.delta", ResponseID: responseID, ItemID: fcID, OutputIndex: outIdx, Delta: tc.Function.Arguments}); err != nil {
-			return nil, err
+			return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 		}
 		if err := emit(responses.Event{EventID: responses.EventID(), Type: "response.function_call_arguments.done", ResponseID: responseID, ItemID: fcID, OutputIndex: outIdx, Arguments: tc.Function.Arguments}); err != nil {
-			return nil, err
+			return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 		}
 		doneItem := responses.FunctionCallOutputItem(fcID, tc.ID, tc.Function.Name, tc.Function.Arguments, "completed")
 		if err := emit(responses.Event{EventID: responses.EventID(), Type: "response.output_item.done", ResponseID: responseID, ItemID: fcID, OutputIndex: outIdx, Item: &doneItem}); err != nil {
-			return nil, err
+			return buildPartialResp(aggregated, aggregated.Content, aggregated.Reasoning), err
 		}
 		output = append(output, doneItem)
 	}
@@ -445,15 +504,16 @@ func executeChatGPTResponsesStream(
 	} else {
 		terminalEvent = responses.CompletedEvent(responseID, model, created, output)
 	}
-	attachResponseConversation(terminalEvent.Response, aggregated, inputTokens)
+	convScope := tenantAffinityScope(c, "convstate")
+	attachResponseConversation(convScope, terminalEvent.Response, aggregated, inputTokens)
 	if err := emit(terminalEvent); err != nil {
 		return terminalEvent.Response, err
 	}
 	if autoAffinity {
-		convAffinity.Save(affinityScope, originalMessages, aggregated.ConversationId, aggregated.MessageId)
+		convAffinity.SaveWithAccount(affinityScope, originalMessages, aggregated.ConversationId, aggregated.MessageId, backend.StoreAccountID)
 	}
 	backend.NoteConversation(aggregated.ConversationId)
-	convStates.Note(aggregated.ConversationId, aggregated.MessageId)
+	convStates.NoteWithAccountScoped(convScope, aggregated.ConversationId, aggregated.MessageId, backend.StoreAccountID)
 	backend.AsyncSentinelPing(aggregated.ConversationId, aggregated.MessageId)
 	return terminalEvent.Response, nil
 }
@@ -461,21 +521,18 @@ func executeChatGPTResponsesStream(
 func streamChatGPTToolsBufferAndRetry(
 	c *gin.Context,
 	apiReq *completions.ApiReq,
+	backend *chatgpt_backend.Client,
 	resp *http.Response,
-	releaseInitial func(),
 	responseID, model string,
 	created int64,
 	inputTokens int,
 	emit func(responses.Event) error,
 ) (*chatResult, *responses.Response, error) {
 	currentResp := resp
-	var releaseRetry func()
+	currentBackend := backend
 	defer func() {
 		if currentResp != nil && currentResp != resp && currentResp.Body != nil {
 			_ = currentResp.Body.Close()
-		}
-		if releaseRetry != nil {
-			releaseRetry()
 		}
 	}()
 	var result *chatResult
@@ -484,7 +541,7 @@ func streamChatGPTToolsBufferAndRetry(
 		detector := completions.NewStreamToolDetector(completions.ToolifyTriggerSignal)
 		var textBuf, reasoningBuf strings.Builder
 		var streamErr error
-		result, streamErr = handleChatStream(currentResp, func(event chatStreamEvent) error {
+		result, streamErr = handleChatStreamWithBackend(currentResp, currentBackend, func(event chatStreamEvent) error {
 			if event.IsReasoning {
 				if event.ReasoningDelta != "" {
 					reasoningBuf.WriteString(event.ReasoningDelta)
@@ -511,7 +568,16 @@ func streamChatGPTToolsBufferAndRetry(
 			return nil
 		})
 		if streamErr != nil && streamErr != errToolCallsStreamFinished {
-			return nil, nil, streamErr
+			if result == nil {
+				result = &chatResult{}
+			}
+			if result.Content == "" {
+				result.Content = textBuf.String()
+			}
+			if result.Reasoning == "" {
+				result.Reasoning = reasoningBuf.String()
+			}
+			return result, nil, streamErr
 		}
 		if result == nil {
 			result = &chatResult{}
@@ -533,23 +599,18 @@ func streamChatGPTToolsBufferAndRetry(
 			break
 		}
 		result.Content = textBuf.String()
-		if attempt < maxToolAttempts-1 && looksLikeToolRefusal(result.Content) {
-			// 先释放前一次请求的响应体和并发槽，避免重试时并发槽叠加占满。
+		brokenToolAttempt := detector.State() == "tool_parsing" && len(result.ToolCalls) == 0
+		placeholderReply := (attempt > 0 || apiReq.HasToolResults) && looksLikePlaceholderReply(result.Content)
+		if attempt < maxToolAttempts-1 && (looksLikeToolRefusal(result.Content) || result.UsedInternalTool || brokenToolAttempt || placeholderReply) {
 			if currentResp != nil && currentResp.Body != nil {
 				_ = currentResp.Body.Close()
+				currentResp = nil
 			}
-			if releaseRetry != nil {
-				releaseRetry()
-				releaseRetry = nil
-			} else if releaseInitial != nil {
-				releaseInitial()
-			}
+			// 复用同一 currentBackend 续聊重试，确保同一 conversation_id 不会在多账号池中漂移到其它账号导致 404。
 			retryReq := buildToolRetryChatRequest(apiReq, result)
-			nextResp, nextBackend, err := sendChatRequest(c, completions.BuildChatRequest(retryReq))
-			if nextBackend != nil {
-				setGatewayAccountID(c, nextBackend.StoreAccountID)
-				releaseRetry = nextBackend.Release
-			}
+			retryChatReq := completions.BuildChatRequest(retryReq)
+			applyChatTargetDefaults(currentBackend, retryChatReq)
+			nextResp, err := sendChatRequestRecoveringTooLarge(c, currentBackend, retryChatReq)
 			if err != nil || nextResp == nil {
 				break
 			}
@@ -602,6 +663,8 @@ func streamChatGPTToolsBufferAndRetry(
 			msgID := responses.MessageID()
 			started := responses.TextOutputItemStarted(msgID)
 			_ = emit(responses.OutputItemAddedEvent(responseID, idx, &started))
+			addedPart := responses.ContentPart{Type: "output_text", Text: "", Annotations: []interface{}{}}
+			_ = emit(responses.ContentPartAddedEvent(responseID, msgID, idx, 0, addedPart))
 			_ = emit(responses.Event{EventID: responses.EventID(), Type: "response.output_text.delta", ResponseID: responseID, ItemID: msgID, OutputIndex: idx, ContentIndex: 0, Delta: result.ToolContent})
 			_ = emit(responses.Event{EventID: responses.EventID(), Type: "response.output_text.done", ResponseID: responseID, ItemID: msgID, OutputIndex: idx, ContentIndex: 0, Text: result.ToolContent})
 			donePart := responses.ContentPart{Type: "output_text", Text: result.ToolContent, Annotations: []interface{}{}}
@@ -630,6 +693,8 @@ func streamChatGPTToolsBufferAndRetry(
 		msgID := responses.MessageID()
 		started := responses.TextOutputItemStarted(msgID)
 		_ = emit(responses.OutputItemAddedEvent(responseID, idx, &started))
+		addedPart := responses.ContentPart{Type: "output_text", Text: "", Annotations: []interface{}{}}
+		_ = emit(responses.ContentPartAddedEvent(responseID, msgID, idx, 0, addedPart))
 		_ = emit(responses.Event{EventID: responses.EventID(), Type: "response.output_text.delta", ResponseID: responseID, ItemID: msgID, OutputIndex: idx, ContentIndex: 0, Delta: result.Content})
 		_ = emit(responses.Event{EventID: responses.EventID(), Type: "response.output_text.done", ResponseID: responseID, ItemID: msgID, OutputIndex: idx, ContentIndex: 0, Text: result.Content})
 		donePart := responses.ContentPart{Type: "output_text", Text: result.Content, Annotations: []interface{}{}}
@@ -638,20 +703,25 @@ func streamChatGPTToolsBufferAndRetry(
 		_ = emit(responses.Event{EventID: responses.EventID(), Type: "response.output_item.done", ResponseID: responseID, ItemID: msgID, OutputIndex: idx, Item: &msgItem})
 		output = append(output, msgItem)
 	}
-	compEv := responses.CompletedEvent(responseID, model, created, output)
-	attachResponseConversation(compEv.Response, result, inputTokens)
+	var compEv responses.Event
+	if result.FinishReason == "length" && len(result.ToolCalls) == 0 {
+		compEv = responses.IncompleteEvent(responseID, model, created, "max_output_tokens", output)
+	} else {
+		compEv = responses.CompletedEvent(responseID, model, created, output)
+	}
+	attachResponseConversation(tenantAffinityScope(c, "convstate"), compEv.Response, result, inputTokens)
 	if err := emit(compEv); err != nil {
 		return result, compEv.Response, err
 	}
 	return result, compEv.Response, nil
 }
 
-// resolveActivePlatformAdapter 解析请求对应平台适配器（当前仅启用 chatgpt，其余预留平台返回 501）。
+// resolveActivePlatformAdapter 解析请求对应平台适配器（内置 chatgpt 或已启用外部插件；未安装/已停用平台返回 501）。
 func resolveActivePlatformAdapter(c *gin.Context) (platform.Kind, platform.Adapter, bool) {
 	kind := requestPlatform(c)
 	adapter := platform.GetAdapter(kind)
 	if adapter == nil {
-		common.ErrorResponse(c, http.StatusNotImplemented, fmt.Sprintf("platform %q is reserved and not yet enabled", kind), nil)
+		common.ErrorResponse(c, http.StatusNotImplemented, fmt.Sprintf("platform %q is not enabled or plugin is not installed", kind), nil)
 		return kind, nil, false
 	}
 	return kind, adapter, true
@@ -668,6 +738,59 @@ func settleGatewayResponseUsage(c *gin.Context, model, path string, stream bool,
 		reasonTok = resp.Usage.OutputTokensDetails.ReasoningTokens
 	}
 	recordGatewayUsage(c, model, path, stream, inTok, outTok, reasonTok, 0, time.Since(start).Milliseconds(), statusCode)
+}
+
+func stopParamFromAny(raw interface{}) *completions.StopParam {
+	switch v := raw.(type) {
+	case nil:
+		return nil
+	case string:
+		if v == "" {
+			return nil
+		}
+		return &completions.StopParam{Values: []string{v}}
+	case []string:
+		if len(v) == 0 {
+			return nil
+		}
+		return &completions.StopParam{Values: append([]string(nil), v...)}
+	case []interface{}:
+		vals := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				vals = append(vals, s)
+			}
+		}
+		if len(vals) == 0 {
+			return nil
+		}
+		return &completions.StopParam{Values: vals}
+	}
+	return nil
+}
+
+func hydrateToolNamesFromMessages(messages []completions.ApiMessage) {
+	if len(messages) == 0 {
+		return
+	}
+	callNames := make(map[string]string)
+	for _, msg := range messages {
+		for _, tc := range msg.ToolCalls {
+			if id := strings.TrimSpace(tc.ID); id != "" && strings.TrimSpace(tc.Function.Name) != "" {
+				callNames[id] = strings.TrimSpace(tc.Function.Name)
+			}
+		}
+	}
+	if len(callNames) == 0 {
+		return
+	}
+	for i := range messages {
+		if strings.TrimSpace(messages[i].Role) == "tool" && strings.TrimSpace(messages[i].Name) == "" {
+			if name := callNames[strings.TrimSpace(messages[i].ToolCallID)]; name != "" {
+				messages[i].Name = name
+			}
+		}
+	}
 }
 
 var _ = store.StatusActive

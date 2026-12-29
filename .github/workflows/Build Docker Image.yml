@@ -23,12 +23,18 @@ jobs:
         shell: bash
         id: get_docker_image_tag
         env:
+          EVENT_NAME: ${{ github.event_name }}
           RELEASE_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             release_tag="release-v${GITHUB_SHA::7}"
           else
             release_tag="$(printf '%s' "$RELEASE_MESSAGE" | head -n 1 | awk '{print $1}')"
+            if [[ ! "$release_tag" =~ ^release-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid release tag format: $release_tag" >&2
+              exit 1
+            fi
           fi
           echo "tag=${release_tag#release-v}" >> "$GITHUB_OUTPUT"
 
@@ -37,11 +43,13 @@ jobs:
         id: get_docker_image_repo
         env:
           GHCR_REPO_SECRET: ${{ secrets.GHCR_REPO }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           if [ -n "$GHCR_REPO_SECRET" ]; then
             image_repo="$GHCR_REPO_SECRET"
           else
-            image_repo="ghcr.io/${{ github.repository }}"
+            image_repo="ghcr.io/$GITHUB_REPO"
           fi
           image_repo="$(printf '%s' "$image_repo" | tr '[:upper:]' '[:lower:]')"
           echo "repo=$image_repo" >> "$GITHUB_OUTPUT"

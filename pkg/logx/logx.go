@@ -259,7 +259,7 @@ func StackContext(ctx context.Context, stack error) context.Context {
 }
 
 func FromStackContext(ctx context.Context) error {
-	if v := ctx.Value(tagKey{}); v != nil {
+	if v := ctx.Value(stackKey{}); v != nil {
 		if e, ok := v.(error); ok {
 			return e
 		}

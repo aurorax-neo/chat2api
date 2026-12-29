@@ -2,6 +2,7 @@ package store
 
 import (
 	"chat2api/app/common"
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -27,6 +28,9 @@ func parseCloudflareTrace(body string) (exitIP, exitCountry string) {
 // CheckProxy 通过代理访问 chatgpt.com/cdn-cgi/trace 测试连通性、延迟及出口 IP/地区。
 func CheckProxy(rawURL string) ProxyCheckResult {
 	start := time.Now()
+	if _, err := common.ValidateProxyURL(context.Background(), rawURL); err != nil {
+		return ProxyCheckResult{OK: false, Error: err.Error()}
+	}
 	client := tls_client.NewClient(tls_client.NewClientOptions(15, common.GetClientProfile()))
 	if client == nil {
 		return ProxyCheckResult{OK: false, Error: "http client is nil"}

@@ -101,3 +101,45 @@ func TestPoolPriorityAndConcurrencySlots(t *testing.T) {
 	rel2()
 	rel3()
 }
+
+func TestAcquirePreferredForGroupPinsConversationOwnerAccount(t *testing.T) {
+	p := newAccessTokenPool()
+	exp := time.Now().Add(time.Hour).Unix()
+	p.AddAccessToken(&AccessToken{
+		Token:          "Bearer tok1",
+		ExpiresAt:      exp,
+		StoreAccountID: 1,
+		GroupIDs:       []int64{1},
+		Priority:       50,
+		Concurrency:    1,
+	})
+	p.AddAccessToken(&AccessToken{
+		Token:          "Bearer tok2",
+		ExpiresAt:      exp,
+		StoreAccountID: 2,
+		GroupIDs:       []int64{1},
+		Priority:       50,
+		Concurrency:    1,
+	})
+
+	// Turn 1 acquires account 1
+	t1, r1 := p.AcquireForGroup(1)
+	if t1 == nil || t1.StoreAccountID != 1 {
+		t.Fatalf("expected account 1 first, got %+v", t1)
+	}
+	r1()
+
+	// Without preference, next round-robin would pick account 2; with preferredAccountID=1, it MUST pin account 1!
+	pinned, matched, rPin := p.AcquirePreferredForGroup(1, 1)
+	if pinned == nil || !matched || pinned.StoreAccountID != 1 {
+		t.Fatalf("expected pinned account 1 with matched=true, got tok=%+v matched=%v", pinned, matched)
+	}
+
+	// While account 1 is busy (concurrency=1), another request asking for preferred=1 falls back to account 2 with matched=false
+	fb, fbMatched, rFb := p.AcquirePreferredForGroup(1, 1)
+	if fb == nil || fbMatched || fb.StoreAccountID != 2 {
+		t.Fatalf("expected fallback to account 2 with matched=false when pinned busy, got tok=%+v matched=%v", fb, fbMatched)
+	}
+	rPin()
+	rFb()
+}

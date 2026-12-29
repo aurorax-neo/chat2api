@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { authApi } from '@/api/auth'
-import { clearTokens, getAccessToken, getRefreshToken, setTokens } from '@/api/http'
+import { ApiError, clearTokens, getAccessToken, getRefreshToken, setTokens } from '@/api/http'
 import type { User } from '@/types/api'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -21,8 +21,10 @@ export const useAuthStore = defineStore('auth', () => {
     }
     try {
       user.value = await authApi.me()
-    } catch {
-      clearTokens()
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearTokens()
+      }
       user.value = null
     } finally {
       initialized.value = true

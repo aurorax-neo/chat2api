@@ -3,11 +3,16 @@ package store
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 )
+
+func IsFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
 
 const (
 	RoleAdmin = "admin"
@@ -158,7 +163,8 @@ type Proxy struct {
 	Host        string     `json:"host"`
 	Port        int        `json:"port"`
 	Username    string     `json:"username,omitempty"`
-	Password    string     `json:"password,omitempty"`
+	Password    string     `json:"-"`
+	HasPassword bool       `json:"has_password"`
 	URL         string     `json:"url"`
 	Status      string     `json:"status"`
 	LastCheckAt *time.Time `json:"last_check_at,omitempty"`
@@ -201,6 +207,44 @@ func (p *Proxy) BuildURL() string {
 	return u.String()
 }
 
+// RedactedURL 返回隐藏明文密码的代理地址（供管理 API JSON 展示使用）。
+func (p *Proxy) RedactedURL() string {
+	if p == nil {
+		return ""
+	}
+	proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+	host := strings.TrimSpace(p.Host)
+	if host == "" {
+		raw := strings.TrimSpace(p.URL)
+		if raw == "" {
+			return ""
+		}
+		if u, err := url.Parse(raw); err == nil && u.User != nil {
+			if _, hasPass := u.User.Password(); hasPass {
+				user := u.User.Username()
+				u.User = nil
+				base := strings.TrimPrefix(u.String(), u.Scheme+"://")
+				return fmt.Sprintf("%s://%s:******@%s", u.Scheme, url.User(user).String(), base)
+			}
+		}
+		return raw
+	}
+	if proto == "" {
+		proto = "http"
+	}
+	hostPort := host
+	if p.Port > 0 {
+		hostPort = fmt.Sprintf("%s:%d", host, p.Port)
+	}
+	if p.Password != "" {
+		return fmt.Sprintf("%s://%s:******@%s", proto, url.User(p.Username).String(), hostPort)
+	}
+	if p.Username != "" {
+		return fmt.Sprintf("%s://%s@%s", proto, url.User(p.Username).String(), hostPort)
+	}
+	return fmt.Sprintf("%s://%s", proto, hostPort)
+}
+
 type ProxyInput struct {
 	Name     string `json:"name"`
 	Protocol string `json:"protocol"`
@@ -213,14 +257,15 @@ type ProxyInput struct {
 }
 
 type ProxyUpdate struct {
-	Name     *string `json:"name"`
-	Protocol *string `json:"protocol"`
-	Host     *string `json:"host"`
-	Port     *int    `json:"port"`
-	Username *string `json:"username"`
-	Password *string `json:"password"`
-	URL      *string `json:"url"`
-	Status   *string `json:"status"`
+	Name          *string `json:"name"`
+	Protocol      *string `json:"protocol"`
+	Host          *string `json:"host"`
+	Port          *int    `json:"port"`
+	Username      *string `json:"username"`
+	Password      *string `json:"password"`
+	ClearPassword *bool   `json:"clear_password"`
+	URL           *string `json:"url"`
+	Status        *string `json:"status"`
 }
 
 type ProxyCheckResult struct {
@@ -390,7 +435,7 @@ type Account struct {
 	Extra            map[string]string `json:"extra,omitempty"`
 	ProxyID          int64             `json:"proxy_id"`
 	ProxyName        string            `json:"proxy_name,omitempty"`
-	ProxyURL         string            `json:"proxy_url,omitempty"`
+	ProxyURL         string            `json:"-"`
 	Concurrency      int               `json:"concurrency"`
 	Priority         int               `json:"priority"`
 	RateMultiplier   float64           `json:"rate_multiplier"`
@@ -559,6 +604,50 @@ type SystemSettings struct {
 	SMTPFromEmail string `json:"smtp_from_email"`
 	SMTPFromName  string `json:"smtp_from_name"`
 	SMTPUseTLS    bool   `json:"smtp_use_tls"`
+
+	// Plugin Store
+	PluginStoreURL string `json:"plugin_store_url"`
+}
+
+type PluginRecord struct {
+	ID           string    `json:"id"`
+	Kind         string    `json:"kind"`
+	DisplayName  string    `json:"display_name"`
+	Version      string    `json:"version"`
+	Runtime      string    `json:"runtime"`
+	Source       string    `json:"source"`
+	EndpointURL  string    `json:"endpoint_url,omitempty"`
+	AuthToken    string    `json:"-"`
+	HasAuthToken bool      `json:"has_auth_token"`
+	BinaryPath   string    `json:"binary_path,omitempty"`
+	InstallDir   string    `json:"install_dir,omitempty"`
+	SHA256       string    `json:"sha256,omitempty"`
+	ManifestJSON string    `json:"manifest_json"`
+	ConfigJSON   string    `json:"-"`
+	Enabled      bool      `json:"enabled"`
+	Status       string    `json:"status"`
+	LastError    string    `json:"last_error,omitempty"`
+	InstalledAt  time.Time `json:"installed_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type PluginUpsertInput struct {
+	ID           string
+	Kind         string
+	DisplayName  string
+	Version      string
+	Runtime      string
+	Source       string
+	EndpointURL  string
+	AuthToken    *string
+	BinaryPath   string
+	InstallDir   string
+	SHA256       string
+	ManifestJSON string
+	ConfigJSON   string
+	Enabled      bool
+	Status       string
+	LastError    string
 }
 
 type PublicSettings struct {

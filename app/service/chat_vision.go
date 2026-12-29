@@ -3,6 +3,8 @@ package service
 import (
 	"bytes"
 	"chat2api/app/chatgpt_backend"
+	"chat2api/app/common"
+	"chat2api/app/conf"
 	"chat2api/app/types/chat"
 	"encoding/base64"
 	"encoding/json"
@@ -13,9 +15,8 @@ import (
 	_ "image/png"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/aurorax-neo/tls_client_httpi"
 )
@@ -125,7 +126,11 @@ func existingImageAssetPointer(value string) string {
 }
 
 func uploadChatImage(backend *chatgpt_backend.Client, value string, fileName string) (uploadedImage, error) {
-	data, mimeType, resolvedName, err := decodeInputImage(value, fileName)
+	accountProxy := ""
+	if backend != nil {
+		accountProxy = strings.TrimSpace(backend.ProxyURL)
+	}
+	data, mimeType, resolvedName, err := decodeInputImageWithProxy(value, fileName, accountProxy)
 	if err != nil {
 		return uploadedImage{}, err
 	}
@@ -198,17 +203,49 @@ func uploadChatImage(backend *chatgpt_backend.Client, value string, fileName str
 	return uploadedImage{FileID: meta.FileID, FileName: resolvedName, FileSize: len(data), MimeType: mimeType, Width: width, Height: height}, nil
 }
 
+const maxInputImageBytes = 20 << 20
+
 func decodeInputImage(value string, fallbackName string) ([]byte, string, string, error) {
+	return decodeInputImageWithProxy(value, fallbackName, "")
+}
+
+func decodeInputImageWithProxy(value string, fallbackName string, accountProxy string) ([]byte, string, string, error) {
 	value = strings.TrimSpace(value)
 	fileName := fallbackName
-	if value != "" && len(value) < 512 && !strings.ContainsAny(value, "\r\n") && !strings.HasPrefix(value, "data:") && !strings.HasPrefix(value, "http://") && !strings.HasPrefix(value, "https://") {
-		path := filepath.Clean(value)
-		if data, err := os.ReadFile(path); err == nil {
-			mimeType := http.DetectContentType(data)
-			return data, normalizeImageMime(mimeType), filepath.Base(path), nil
-		}
-	}
 	mimeType := "image/png"
+	if strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
+		proxyURL := strings.TrimSpace(accountProxy)
+		if proxyURL == "" {
+			proxyURL = strings.TrimSpace(conf.GetApp().Proxy)
+		}
+		cli, err := common.NewSafeHTTPClient(15*time.Second, proxyURL)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("image download client failed: %w", err)
+		}
+		resp, err := cli.Get(value)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("fetch image url failed: %w", err)
+		}
+		defer resp.Body.Close()
+		if !isHTTPSuccess(resp.StatusCode) {
+			return nil, "", "", fmt.Errorf("fetch image url returned status %d", resp.StatusCode)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxInputImageBytes+1))
+		if err != nil {
+			return nil, "", "", fmt.Errorf("read image url failed: %w", err)
+		}
+		if len(data) > maxInputImageBytes {
+			return nil, "", "", fmt.Errorf("image exceeds %d MB limit", maxInputImageBytes>>20)
+		}
+		ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
+		if ct == "" || ct == "application/octet-stream" {
+			ct = http.DetectContentType(data)
+		}
+		if !strings.HasPrefix(ct, "image/") {
+			return nil, "", "", fmt.Errorf("remote URL did not return an image (content-type: %s)", ct)
+		}
+		return data, normalizeImageMime(ct), fileName, nil
+	}
 	payload := value
 	if strings.HasPrefix(value, "data:") {
 		header, body, ok := strings.Cut(value, ",")
@@ -229,11 +266,47 @@ func decodeInputImage(value string, fallbackName string) ([]byte, string, string
 }
 
 func imageSize(data []byte) (int, int, error) {
+	if w, h, ok := parseWebPImageSize(data); ok {
+		return w, h, nil
+	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return 0, 0, fmt.Errorf("decode image size failed: %w", err)
 	}
 	return config.Width, config.Height, nil
+}
+
+// parseWebPImageSize 解析 RIFF/WEBP 容器中的 VP8 / VP8L / VP8X 宽高头，避免额外引入外部图像解码依赖。
+func parseWebPImageSize(data []byte) (int, int, bool) {
+	if len(data) < 25 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return 0, 0, false
+	}
+	chunk := string(data[12:16])
+	switch chunk {
+	case "VP8X":
+		if len(data) < 30 {
+			return 0, 0, false
+		}
+		w := 1 + (int(data[24]) | int(data[25])<<8 | int(data[26])<<16)
+		h := 1 + (int(data[27]) | int(data[28])<<8 | int(data[29])<<16)
+		return w, h, w > 0 && h > 0
+	case "VP8L":
+		if len(data) < 25 || data[20] != 0x2f {
+			return 0, 0, false
+		}
+		bits := uint32(data[21]) | uint32(data[22])<<8 | uint32(data[23])<<16 | uint32(data[24])<<24
+		w := int(bits&0x3FFF) + 1
+		h := int((bits>>14)&0x3FFF) + 1
+		return w, h, w > 0 && h > 0
+	case "VP8 ":
+		if len(data) < 30 || data[23] != 0x9d || data[24] != 0x01 || data[25] != 0x2a {
+			return 0, 0, false
+		}
+		w := int(uint16(data[26])|uint16(data[27])<<8) & 0x3FFF
+		h := int(uint16(data[28])|uint16(data[29])<<8) & 0x3FFF
+		return w, h, w > 0 && h > 0
+	}
+	return 0, 0, false
 }
 
 func normalizeImageMime(mimeType string) string {

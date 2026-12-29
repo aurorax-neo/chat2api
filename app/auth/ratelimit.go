@@ -8,6 +8,7 @@ import (
 type IPRateLimiter struct {
 	mu      sync.Mutex
 	buckets map[string][]time.Time
+	ops     uint64
 }
 
 func NewIPRateLimiter() *IPRateLimiter {
@@ -26,6 +27,15 @@ func (l *IPRateLimiter) Allow(bucket, ip string, limit int, window time.Duration
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.ops++
+	if l.ops%256 == 0 || len(l.buckets) > 2048 {
+		staleCutoff := now.Add(-max(window, 15*time.Minute))
+		for k, tsList := range l.buckets {
+			if len(tsList) == 0 || !tsList[len(tsList)-1].After(staleCutoff) {
+				delete(l.buckets, k)
+			}
+		}
+	}
 	prev := l.buckets[key]
 	kept := prev[:0]
 	for _, ts := range prev {

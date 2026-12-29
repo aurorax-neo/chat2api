@@ -30,10 +30,13 @@ type AuditLog struct {
 
 // Store 是基于 SQLite 的管理存储。
 type Store struct {
-	mu     sync.Mutex
-	path   string
-	db     *sql.DB
-	onSync func()
+	mu            sync.Mutex
+	path          string
+	db            *sql.DB
+	onSync        func()
+	modRulesMu    sync.RWMutex
+	modRulesCache []*ModerationRule
+	modRulesValid bool
 }
 
 var (
@@ -117,41 +120,47 @@ func (s *Store) bootstrap() error {
 		return err
 	}
 
-	// 2) Ensure at least one admin user exists.
-	var adminCount int64
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ?`, RoleAdmin).Scan(&adminCount); err != nil {
+	// 2) Ensure at least one active admin user exists.
+	var activeAdminCount int64
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ? AND status = ?`, RoleAdmin, StatusActive).Scan(&activeAdminCount); err != nil {
 		return err
 	}
-	if adminCount == 0 {
+	if activeAdminCount == 0 {
 		email := strings.ToLower(strings.TrimSpace(os.Getenv("CHAT2API_ADMIN_EMAIL")))
 		if email == "" {
 			email = "admin@chat2api.local"
 		}
-		password := strings.TrimSpace(os.Getenv("CHAT2API_ADMIN_PASSWORD"))
-		generated := false
-		if password == "" {
-			password = RandomToken(8) // 16 hex chars
-			generated = true
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-		if err != nil {
-			return err
-		}
-		username := emailPrefix(email)
-		if username == "" {
-			username = "admin"
-		}
-		if _, err := s.db.Exec(
-			`INSERT INTO users(email, username, password_hash, role, status, balance, concurrency, allowed_groups, token_version, notes, created_at, updated_at)
-			 VALUES(?, ?, ?, ?, ?, 0, 10, '[]', 1, 'bootstrap admin', ?, ?)`,
-			email, username, string(hash), RoleAdmin, StatusActive, now, now,
-		); err != nil {
-			return fmt.Errorf("bootstrap admin user: %w", err)
-		}
-		if generated {
-			credPath := filepath.Join(filepath.Dir(s.path), "admin.credentials.txt")
-			_ = os.WriteFile(credPath, []byte(fmt.Sprintf("email=%s\npassword=%s\n", email, password)), 0600)
-			fmt.Printf("[chat2api] initialized admin user: email=%s password=%s (saved to %s)\n", email, password, credPath)
+		if existing := s.FindUserByEmail(email); existing != nil {
+			if _, err := s.db.Exec(`UPDATE users SET role = ?, status = ?, updated_at = ? WHERE id = ?`, RoleAdmin, StatusActive, now, existing.ID); err != nil {
+				return fmt.Errorf("reactivate bootstrap admin: %w", err)
+			}
+		} else {
+			password := strings.TrimSpace(os.Getenv("CHAT2API_ADMIN_PASSWORD"))
+			generated := false
+			if password == "" {
+				password = RandomToken(8) // 16 hex chars
+				generated = true
+			}
+			hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+			if err != nil {
+				return err
+			}
+			username := emailPrefix(email)
+			if username == "" {
+				username = "admin"
+			}
+			if _, err := s.db.Exec(
+				`INSERT INTO users(email, username, password_hash, role, status, balance, concurrency, allowed_groups, token_version, notes, created_at, updated_at)
+				 VALUES(?, ?, ?, ?, ?, 0, 10, '[]', 1, 'bootstrap admin', ?, ?)`,
+				email, username, string(hash), RoleAdmin, StatusActive, now, now,
+			); err != nil {
+				return fmt.Errorf("bootstrap admin user: %w", err)
+			}
+			if generated {
+				credPath := s.bootstrapCredentialsPath()
+				_ = os.WriteFile(credPath, []byte(fmt.Sprintf("email=%s\npassword=%s\n", email, password)), 0600)
+				fmt.Printf("[chat2api] initialized admin user: email=%s (credentials saved to %s with mode 0600; change password after first login)\n", email, credPath)
+			}
 		}
 	}
 
@@ -169,10 +178,43 @@ func (s *Store) bootstrap() error {
 			return fmt.Errorf("bootstrap default group: %w", err)
 		}
 	}
+
+	// 4) Backfill legacy v1 api_keys (user_id=0 / group_id=0) and orphan accounts without account_groups bindings.
+	// 仅回填与默认分组同平台（chatgpt）的历史孤儿账号，避免重启后将未分组外部插件账号误挂到 chatgpt 默认分组。
+	var defaultGroupID, activeAdminID int64
+	var defaultGroupPlatform string
+	_ = s.db.QueryRow(`SELECT id, platform FROM groups ORDER BY sort_order ASC, id ASC LIMIT 1`).Scan(&defaultGroupID, &defaultGroupPlatform)
+	_ = s.db.QueryRow(`SELECT id FROM users WHERE role = ? AND status = ? ORDER BY id ASC LIMIT 1`, RoleAdmin, StatusActive).Scan(&activeAdminID)
+	if defaultGroupID > 0 {
+		defaultGroupPlatform = normalizePlatform(defaultGroupPlatform)
+		_, _ = s.db.Exec(`UPDATE api_keys SET group_id = ? WHERE group_id <= 0`, defaultGroupID)
+		_, _ = s.db.Exec(
+			`INSERT OR IGNORE INTO account_groups(account_id, group_id, priority, created_at)
+			 SELECT a.id, ?, CASE WHEN a.priority > 0 THEN a.priority ELSE 50 END, ?
+			 FROM accounts a
+			 WHERE a.platform = ? AND NOT EXISTS (SELECT 1 FROM account_groups ag WHERE ag.account_id = a.id)`,
+			defaultGroupID, now, defaultGroupPlatform,
+		)
+		_, _ = s.db.Exec(`UPDATE accounts SET group_id = ? WHERE group_id <= 0 AND platform = ?`, defaultGroupID, defaultGroupPlatform)
+	}
+	if activeAdminID > 0 {
+		_, _ = s.db.Exec(`UPDATE api_keys SET user_id = ? WHERE user_id <= 0`, activeAdminID)
+	}
 	return nil
 }
 
 // ─── 通用工具 ────────────────────────────────────────────────────────────────
+
+func (s *Store) bootstrapCredentialsPath() string {
+	return filepath.Join(filepath.Dir(s.path), "admin.credentials.txt")
+}
+
+func (s *Store) removeBootstrapCredentialsFile() {
+	if s == nil || strings.TrimSpace(s.path) == "" {
+		return
+	}
+	_ = os.Remove(s.bootstrapCredentialsPath())
+}
 
 func RandomToken(nBytes int) string {
 	b := make([]byte, nBytes)
@@ -311,7 +353,10 @@ func (s *Store) ValidateAPIKey(k *APIKey) (int, string) {
 
 type ctxKey string
 
-const apiKeyCtxKey ctxKey = "chat2api.store.api_key"
+const (
+	apiKeyCtxKey             ctxKey = "chat2api.store.api_key"
+	preferredAccountIDCtxKey ctxKey = "chat2api.store.preferred_account_id"
+)
 
 func WithAPIKey(ctx context.Context, k *APIKey) context.Context {
 	return context.WithValue(ctx, apiKeyCtxKey, k)
@@ -325,6 +370,23 @@ func APIKeyFromContext(ctx context.Context) *APIKey {
 		return k
 	}
 	return nil
+}
+
+func WithPreferredAccountID(ctx context.Context, accountID int64) context.Context {
+	if ctx == nil || accountID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, preferredAccountIDCtxKey, accountID)
+}
+
+func PreferredAccountIDFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if id, ok := ctx.Value(preferredAccountIDCtxKey).(int64); ok {
+		return id
+	}
+	return 0
 }
 
 func ProxyForAccount(s *Store, a *Account) string {

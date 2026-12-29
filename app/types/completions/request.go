@@ -134,9 +134,9 @@ type ApiReq struct {
 	ResponseFormat      *ResponseFormat   `json:"response_format,omitempty"`
 	ReasoningEffort     string            `json:"reasoning_effort,omitempty"`
 	StreamOptions       *StreamOptions    `json:"stream_options,omitempty"`
-	User                string            `json:"user,omitempty"`
-	Metadata            map[string]string `json:"metadata,omitempty"`
-	Store               *bool             `json:"store,omitempty"`
+	User                string                 `json:"user,omitempty"`
+	Metadata            map[string]interface{} `json:"metadata,omitempty"`
+	Store               *bool                  `json:"store,omitempty"`
 	NewMessages         string            `json:"-"`
 	HasToolResults      bool              `json:"-"`
 }

@@ -35,6 +35,7 @@ type AccessToken struct {
 	RefreshToken   string  `yaml:"refresh_token,omitempty"`
 	SessionToken   string  `yaml:"session_token,omitempty"`
 	DeviceID       string  `yaml:"device_id,omitempty"`
+	Locale         string  `yaml:"locale,omitempty"`
 	AccountIndex   int     `yaml:"-"`
 	StoreAccountID int64   `yaml:"-"`
 	GroupID        int64   `yaml:"-"`
@@ -94,10 +95,23 @@ func (a *AccessTokenPool) AddAccessToken(accessToken *AccessToken) {
 }
 
 func (a *AccessTokenPool) Reset() {
+	a.ReplaceAll(nil)
+}
+
+// ReplaceAll 在单次加锁内原子替换全部可用账号，消除 Reset + AddAccessToken 之间的空池窗口与并发重复追加。
+func (a *AccessTokenPool) ReplaceAll(accessTokens []*AccessToken) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.AccessTokens = make([]*AccessToken, 0)
-	a.index = -1
+	next := make([]*AccessToken, 0, len(accessTokens))
+	for _, t := range accessTokens {
+		if t != nil {
+			next = append(next, t)
+		}
+	}
+	a.AccessTokens = next
+	if len(next) == 0 || a.index >= len(next) {
+		a.index = -1
+	}
 	if a.inFlight == nil {
 		a.inFlight = make(map[int64]int)
 	}
@@ -173,6 +187,68 @@ func (a *AccessTokenPool) GetAccessTokenForGroup(groupID int64) *AccessToken {
 	return tok
 }
 
+func (a *AccessTokenPool) acquireSlotLocked(chosen *AccessToken) (*AccessToken, func()) {
+	if a.inFlight == nil {
+		a.inFlight = make(map[int64]int)
+	}
+	key := chosen.accountKey()
+	a.inFlight[key]++
+	cp := *chosen
+	if len(chosen.GroupIDs) > 0 {
+		cp.GroupIDs = append([]int64(nil), chosen.GroupIDs...)
+	}
+	var onceRel sync.Once
+	release := func() {
+		onceRel.Do(func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.inFlight[key] > 0 {
+				a.inFlight[key]--
+				if a.inFlight[key] == 0 {
+					delete(a.inFlight, key)
+				}
+			}
+		})
+	}
+	return &cp, release
+}
+
+// AcquirePreferredForGroup 优先尝试占用指定 StoreAccountID（用于多轮续聊钉死会话归属账号），
+// 若该账号不存在、不可用或并发槽已满，则自动回退常规分组调度并返回 matchedPreferred=false。
+func (a *AccessTokenPool) AcquirePreferredForGroup(groupID int64, preferredAccountID int64) (*AccessToken, bool, func()) {
+	if preferredAccountID <= 0 {
+		tok, rel := a.AcquireForGroup(groupID)
+		return tok, false, rel
+	}
+	a.mu.Lock()
+	if len(a.AccessTokens) == 0 {
+		a.mu.Unlock()
+		return nil, false, func() {}
+	}
+	if a.inFlight == nil {
+		a.inFlight = make(map[int64]int)
+	}
+	now := common.GetTimestampSecond(0)
+	for _, tok := range a.AccessTokens {
+		if tok == nil || tok.StoreAccountID != preferredAccountID || !tok.belongsToGroup(groupID) {
+			continue
+		}
+		if tok.CanUseAt > now || tok.ExpiresAt <= now {
+			break
+		}
+		key := tok.accountKey()
+		if tok.Concurrency > 0 && a.inFlight[key] >= tok.Concurrency {
+			break
+		}
+		cp, rel := a.acquireSlotLocked(tok)
+		a.mu.Unlock()
+		return cp, true, rel
+	}
+	a.mu.Unlock()
+	tok, rel := a.AcquireForGroup(groupID)
+	return tok, false, rel
+}
+
 // AcquireForGroup 按分组选择可用账号并占用并发槽：
 // 按 Priority 升序分桶，同优先级内按最少活跃并发 + 轮询选择，返回账号副本和幂等释放函数。
 func (a *AccessTokenPool) AcquireForGroup(groupID int64) (*AccessToken, func()) {
@@ -215,27 +291,31 @@ func (a *AccessTokenPool) AcquireForGroup(groupID int64) (*AccessToken, func()) 
 		return nil, func() {}
 	}
 	a.index = bestIdx
-	chosen := a.AccessTokens[bestIdx]
-	key := chosen.accountKey()
-	a.inFlight[key]++
-	cp := *chosen
-	if len(chosen.GroupIDs) > 0 {
-		cp.GroupIDs = append([]int64(nil), chosen.GroupIDs...)
+	return a.acquireSlotLocked(a.AccessTokens[bestIdx])
+}
+
+// AcquireRefreshableForGroup 返回指定分组中带 refresh_token 或 session_token、未在冷却且有空闲并发槽的账号副本及释放函数。
+func (a *AccessTokenPool) AcquireRefreshableForGroup(groupID int64) (*AccessToken, func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.inFlight == nil {
+		a.inFlight = make(map[int64]int)
 	}
-	var onceRel sync.Once
-	release := func() {
-		onceRel.Do(func() {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if a.inFlight[key] > 0 {
-				a.inFlight[key]--
-				if a.inFlight[key] == 0 {
-					delete(a.inFlight, key)
-				}
-			}
-		})
+	now := common.GetTimestampSecond(0)
+	for _, v := range a.AccessTokens {
+		if v == nil || !v.belongsToGroup(groupID) || (strings.TrimSpace(v.RefreshToken) == "" && strings.TrimSpace(v.SessionToken) == "") {
+			continue
+		}
+		if v.CanUseAt > now {
+			continue
+		}
+		key := v.accountKey()
+		if v.Concurrency > 0 && a.inFlight[key] >= v.Concurrency {
+			continue
+		}
+		return a.acquireSlotLocked(v)
 	}
-	return &cp, release
+	return nil, func() {}
 }
 
 // GetRefreshableAccessTokenForGroup 返回指定分组中带 refresh_token 或 session_token 且未在冷却中的账号副本。
@@ -300,9 +380,11 @@ func (a *AccessTokenPool) UpdateAccountToken(accountIndex int, oldToken string, 
 		if v == nil {
 			continue
 		}
-		matched := oldToken != "" && v.Token == oldToken
-		if !matched && accountIndex >= 0 && v.AccountIndex == accountIndex {
-			matched = true
+		matched := false
+		if accountIndex >= 0 {
+			matched = v.AccountIndex == accountIndex
+		} else {
+			matched = oldToken != "" && v.Token == oldToken
 		}
 		if !matched {
 			continue
@@ -329,9 +411,11 @@ func (a *AccessTokenPool) UpdateAccountSessionToken(accountIndex int, oldToken s
 		if v == nil {
 			continue
 		}
-		matched := oldToken != "" && v.Token == oldToken
-		if !matched && accountIndex >= 0 && v.AccountIndex == accountIndex {
-			matched = true
+		matched := false
+		if accountIndex >= 0 {
+			matched = v.AccountIndex == accountIndex
+		} else {
+			matched = oldToken != "" && v.Token == oldToken
 		}
 		if !matched {
 			continue
@@ -357,6 +441,31 @@ func (a *AccessTokenPool) SetCanUseAt(token string, canUseAt int64) {
 		if v != nil && v.Token == token {
 			v.CanUseAt = canUseAt
 			break
+		}
+	}
+}
+
+func (a *AccessTokenPool) SetCanUseAtByStoreAccountID(storeAccountID int64, fallbackToken string, canUseAt int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if storeAccountID > 0 {
+		matched := false
+		for _, v := range a.AccessTokens {
+			if v != nil && v.StoreAccountID == storeAccountID {
+				v.CanUseAt = canUseAt
+				matched = true
+			}
+		}
+		if matched {
+			return
+		}
+	}
+	if fallbackToken != "" {
+		for _, v := range a.AccessTokens {
+			if v != nil && v.Token == fallbackToken {
+				v.CanUseAt = canUseAt
+				break
+			}
 		}
 	}
 }

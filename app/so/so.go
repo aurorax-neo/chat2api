@@ -19,13 +19,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+)
+
+const (
+	soMaxSteps = 200000
+	soMaxDepth = 32
 )
 
 // ─── 保留寄存器编号(对齐 out.js / OpenSentinel)───────────────────────────────
@@ -88,6 +95,19 @@ func (s *Session) Start() <-chan struct{} {
 	return done
 }
 
+// Cancel 通知异步 collector 立即中止执行（例如 sentinelFinalize 失败时回收后台协程）。
+func (s *Session) Cancel() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	c := s.collector
+	s.mu.Unlock()
+	if c != nil {
+		c.cancelled.Store(true)
+	}
+}
+
 // Snapshot 跑 snapshot_dx,产出 base64 字符串(对齐 OpenSentinel/client.js:155
 // 返回值)。如果 collector 还没跑完,会自动等(60s 上限,与 collector 超时对齐)。
 func (s *Session) Snapshot(snapshotDX string) (string, error) {
@@ -107,14 +127,14 @@ func (s *Session) Snapshot(snapshotDX string) (string, error) {
 		select {
 		case <-done:
 		case <-time.After(60 * time.Second):
+			collector.cancelled.Store(true)
 			return "", errors.New("so: collector timeout")
 		}
 	}
 	s.mu.Lock()
-	collectorErr := s.err
-	s.mu.Unlock()
-	if collectorErr != nil {
-		return "", collectorErr
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return "", s.err
 	}
 	return collector.run(s.reqToken, snapshotDX, false /* snapshot mode */)
 }
@@ -150,12 +170,16 @@ func BuildToken(soResult, chatReqToken, deviceID, flow string) (string, error) {
 //   - success/error 处理器把 jsToString(t) 用 latin1 编码后 base64(对齐浏览器 btoa
 //     对 128-255 字符的二进制行为)
 type soSolver struct {
-	regs     map[string]any
-	window   map[string]any
-	done     bool
-	resolved string
-	rejected string
-	profile  *browserfp.Profile
+	regs         map[string]any
+	window       map[string]any
+	done         bool
+	resolved     string
+	rejected     string
+	profile      *browserfp.Profile
+	cancelled    atomic.Bool
+	totalSteps   int
+	depth        int
+	stepOverflow bool
 }
 
 func newSOSolver() *soSolver { return &soSolver{regs: map[string]any{}} }
@@ -167,13 +191,28 @@ type regMapRef struct{ s *soSolver }
 // run 跑一段字节码。collector=true 时不设 success/error(不终止 VM,只填 regs);
 // collector=false 时设 success/error,期待 VM 通过 reg 3/4 退出。
 func (s *soSolver) run(reqToken, dx string, collector bool) (string, error) {
-	s.regs = map[string]any{}
-	s.profile = browserfp.Get()
-	s.window = s.buildWindow()
+	s.totalSteps = 0
+	s.depth = 0
+	s.stepOverflow = false
+	return s.runWithBudget(reqToken, dx, collector)
+}
+
+func (s *soSolver) runWithBudget(reqToken, dx string, collector bool) (string, error) {
+	if collector || s.window == nil {
+		// collector 模式初始化一次完整的 VM 状态（opcode 表 + 浏览器 window mock）。
+		// snapshot 模式复用同一个 solver 的 regs/window —— snapshot_dx 字节码读取的
+		// 正是 collector_dx 写入的寄存器与 window.__oai_so_* 采样值。
+		s.regs = map[string]any{}
+		s.profile = browserfp.Get()
+		s.window = s.buildWindow()
+		s.initRuntime()
+	} else {
+		s.profile = browserfp.Get()
+		s.setReg(windowReg, s.window)
+	}
 	s.done = false
 	s.resolved = ""
 	s.rejected = ""
-	s.initRuntime()
 
 	if !collector {
 		s.setReg(successReg, vmFunc(func(args ...any) (any, error) {
@@ -230,6 +269,9 @@ func (s *soSolver) run(reqToken, dx string, collector bool) (string, error) {
 				s.setReg(pcReg, copyAnySlice(innerQueue))
 				if err := s.runQueue(); err != nil {
 					s.setReg(pcReg, prevQ)
+					if s.stepOverflow || s.cancelled.Load() {
+						return nil, err
+					}
 					return err.Error(), nil
 				}
 				s.setReg(pcReg, prevQ)
@@ -252,11 +294,17 @@ func (s *soSolver) run(reqToken, dx string, collector bool) (string, error) {
 	s.setReg(pcReg, queue)
 
 	if err := s.runQueue(); err != nil && !s.done {
+		if s.stepOverflow || s.cancelled.Load() {
+			return "", err
+		}
 		if !collector {
 			if success, ok := s.getReg(successReg).(vmFunc); ok {
 				_, _ = success(fmt.Sprintf("%d: %v", 0, err))
 			}
 		}
+	}
+	if s.stepOverflow {
+		return "", fmt.Errorf("so: vm execution budget exceeded (%d steps)", s.totalSteps)
 	}
 	if !collector {
 		if s.rejected != "" {
@@ -277,7 +325,19 @@ func (s *soSolver) initRuntime() {
 		if len(args) == 0 {
 			return nil, nil
 		}
-		v, err := s.run(s.jsToString(s.getReg(xorKeyReg)), s.jsToString(args[0]), true)
+		child := newSOSolver()
+		child.totalSteps = s.totalSteps
+		child.depth = s.depth
+		v, err := child.runWithBudget(s.jsToString(s.getReg(xorKeyReg)), s.jsToString(args[0]), true)
+		s.totalSteps = child.totalSteps
+		if child.stepOverflow || s.totalSteps > soMaxSteps {
+			s.stepOverflow = true
+			s.done = true
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("so: vm step limit exceeded (%d)", soMaxSteps)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -460,8 +520,14 @@ func (s *soSolver) initRuntime() {
 		prevQ := s.copyQueue()
 		newInstr, _ := args[1].([]any)
 		s.setReg(pcReg, append([]any{}, newInstr...))
-		s.runQueue()
+		err := s.runQueue()
 		s.setReg(pcReg, prevQ)
+		if err != nil {
+			if s.stepOverflow || s.cancelled.Load() {
+				return nil, err
+			}
+			s.setReg(args[0], err.Error())
+		}
 		return nil, nil
 	}))
 	s.setReg(23, vmFunc(func(args ...any) (any, error) {
@@ -561,6 +627,10 @@ func (s *soSolver) initRuntime() {
 
 func (s *soSolver) buildWindow() map[string]any {
 	fp := s.profile
+	if fp == nil {
+		fp = browserfp.Get()
+		s.profile = fp
+	}
 	ua := defaultUA
 
 	body := mkElement("body")
@@ -647,14 +717,15 @@ func (s *soSolver) buildWindow() map[string]any {
 		"documentElement": html,
 		"currentScript":   sdk,
 		"scripts":         scripts,
-		"createElement": func(tag any) any {
-			if toStr(tag) == "canvas" {
-				return mkElement("canvas")
+		"createElement": vmFunc(func(args ...any) (any, error) {
+			tag := toStr(argAt(args, 0))
+			if tag == "canvas" {
+				return mkElement("canvas"), nil
 			}
-			return mkElement(toStr(tag))
-		},
-		"getElementById": func() any { return nil },
-		"querySelector":  func() any { return nil },
+			return mkElement(tag), nil
+		}),
+		"getElementById": vmFunc(func(args ...any) (any, error) { return nil, nil }),
+		"querySelector":  vmFunc(func(args ...any) (any, error) { return nil, nil }),
 	}
 
 	location := doc["location"].(map[string]any)
@@ -671,6 +742,11 @@ func (s *soSolver) buildWindow() map[string]any {
 			"jsHeapSizeLimit": fp.JSHeapSizeLimit,
 		},
 	}
+
+	perf["now"] = vmFunc(func(args ...any) (any, error) {
+		return perfBase + float64(time.Since(start).Nanoseconds())/1e6, nil
+	})
+	perf["timeOrigin"] = float64(start.UnixMilli()) - perfBase
 
 	mockWin := map[string]any{
 		"navigator":   nav,
@@ -691,13 +767,79 @@ func (s *soSolver) buildWindow() map[string]any {
 		"localStorage":    newStorageProxy(),
 		"sessionStorage":  newStorageProxy(),
 		"history":         map[string]any{"length": 1},
-		"setTimeout":      time.AfterFunc,
-		"setInterval":     time.Tick,
-		"atob":            func(s any) any { return atobLatin1(toStr(s)) },
-		"btoa":            func(s any) any { return latin1Base64Encode(toStr(s)) },
+		"atob":            vmFunc(func(args ...any) (any, error) { return atobLatin1(toStr(argAt(args, 0))), nil }),
+		"btoa":            vmFunc(func(args ...any) (any, error) { return latin1Base64Encode(toStr(argAt(args, 0))), nil }),
 		"console":         map[string]any{},
 		"origin":          "https://chatgpt.com",
 		"isSecureContext": true,
+		"Reflect": map[string]any{
+			"set": vmFunc(func(args ...any) (any, error) {
+				if len(args) < 3 {
+					return true, nil
+				}
+				if target, ok := args[0].(map[string]any); ok {
+					target[toStr(args[1])] = args[2]
+				}
+				return true, nil
+			}),
+		},
+		"Object": map[string]any{
+			"create": vmFunc(func(args ...any) (any, error) {
+				return map[string]any{}, nil
+			}),
+			"keys": vmFunc(func(args ...any) (any, error) {
+				if len(args) == 0 {
+					return []any{}, nil
+				}
+				if target, ok := args[0].(map[string]any); ok {
+					out := make([]any, 0, len(target))
+					for k := range target {
+						out = append(out, k)
+					}
+					return out, nil
+				}
+				return []any{}, nil
+			}),
+		},
+		"Date": map[string]any{
+			"now": vmFunc(func(args ...any) (any, error) {
+				return float64(time.Now().UnixMilli()), nil
+			}),
+		},
+		"Math": map[string]any{
+			"sqrt": vmFunc(func(args ...any) (any, error) {
+				n, _ := s.asNumber(argAt(args, 0))
+				return math.Sqrt(n), nil
+			}),
+			"hypot": vmFunc(func(args ...any) (any, error) {
+				sum := 0.0
+				for _, a := range args {
+					n, _ := s.asNumber(a)
+					sum += n * n
+				}
+				return math.Sqrt(sum), nil
+			}),
+			"random": vmFunc(func(args ...any) (any, error) {
+				return rand.Float64(), nil
+			}),
+			"abs": vmFunc(func(args ...any) (any, error) {
+				n, _ := s.asNumber(argAt(args, 0))
+				return math.Abs(n), nil
+			}),
+		},
+		"Number": map[string]any{
+			"isSafeInteger": vmFunc(func(args ...any) (any, error) {
+				n, ok := s.asNumber(argAt(args, 0))
+				if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
+					return false, nil
+				}
+				return n == math.Trunc(n) && math.Abs(n) <= 9007199254740991, nil
+			}),
+		},
+		"addEventListener":    vmFunc(func(args ...any) (any, error) { return nil, nil }),
+		"removeEventListener": vmFunc(func(args ...any) (any, error) { return nil, nil }),
+		"setTimeout":          vmFunc(func(args ...any) (any, error) { return float64(0), nil }),
+		"setInterval":         vmFunc(func(args ...any) (any, error) { return float64(0), nil }),
 	}
 	mockWin["window"] = mockWin
 	mockWin["self"] = mockWin
@@ -707,12 +849,29 @@ func (s *soSolver) buildWindow() map[string]any {
 
 // ─── 注册/读取工具 ────────────────────────────────────────────────────────────
 
+func argAt(args []any, index int) any {
+	if index < len(args) {
+		return args[index]
+	}
+	return nil
+}
+
 func (s *soSolver) setReg(key any, value any) { s.regs[regKey(key)] = value }
 func (s *soSolver) getReg(key any) any        { return s.regs[regKey(key)] }
 func (s *soSolver) copyQueue() []any          { q, _ := s.getReg(pcReg).([]any); return copyAnySlice(q) }
 
 func (s *soSolver) runQueue() error {
-	for {
+	s.depth++
+	defer func() { s.depth-- }()
+	if s.depth > soMaxDepth {
+		s.stepOverflow = true
+		s.done = true
+		return fmt.Errorf("so: vm call depth limit exceeded (%d)", soMaxDepth)
+	}
+	for !s.done {
+		if s.cancelled.Load() {
+			return errors.New("so: execution cancelled")
+		}
 		q, ok := s.getReg(pcReg).([]any)
 		if !ok || len(q) == 0 {
 			return nil
@@ -722,6 +881,12 @@ func (s *soSolver) runQueue() error {
 		if !ok || len(ins) == 0 {
 			continue
 		}
+		s.totalSteps++
+		if s.totalSteps > soMaxSteps {
+			s.stepOverflow = true
+			s.done = true
+			return fmt.Errorf("so: vm step limit exceeded (%d)", soMaxSteps)
+		}
 		fn, ok := s.getReg(ins[0]).(vmFunc)
 		if !ok {
 			return fmt.Errorf("so: opcode %v not callable", ins[0])
@@ -730,6 +895,7 @@ func (s *soSolver) runQueue() error {
 			return err
 		}
 	}
+	return nil
 }
 
 func (s *soSolver) callFn(value any, args ...any) (any, error) {
@@ -791,6 +957,13 @@ func (s *soSolver) valuesEqual(left, right any) bool {
 }
 
 func (s *soSolver) jsToString(value any) string {
+	return s.jsToStringDepth(value, 0)
+}
+
+func (s *soSolver) jsToStringDepth(value any, depth int) string {
+	if depth > soMaxDepth {
+		return "[object Object]"
+	}
 	switch v := value.(type) {
 	case nil:
 		return "undefined"
@@ -810,7 +983,7 @@ func (s *soSolver) jsToString(value any) string {
 	case []any:
 		parts := make([]string, 0, len(v))
 		for _, it := range v {
-			parts = append(parts, s.jsToString(it))
+			parts = append(parts, s.jsToStringDepth(it, depth+1))
 		}
 		return strings.Join(parts, ",")
 	case map[string]any:
@@ -850,18 +1023,19 @@ func (s *soSolver) jsGetProp(obj any, prop any) any {
 		}
 		return v[i]
 	case string:
+		runes := []rune(v)
 		if toStr(prop) == "length" {
-			return float64(len(v))
+			return float64(len(runes))
 		}
 		idx, ok := prop.(float64)
 		if !ok {
 			idx = 0
 		}
 		i := int(idx)
-		if i < 0 || i >= len(v) {
+		if i < 0 || i >= len(runes) {
 			return nil
 		}
-		return string([]rune(v)[i])
+		return string(runes[i])
 	}
 	return nil
 }
@@ -925,33 +1099,49 @@ func mkElement(tag string) *mockElement {
 // newStorageProxy 简化版 localStorage 代理(只满足字节码基本 get/set,够用)。
 func newStorageProxy() map[string]any {
 	data := map[string]string{}
-	return map[string]any{
-		"getItem":    func(k any) any { return data[toStr(k)] },
-		"setItem":    func(k, v any) any { data[toStr(k)] = toStr(v); return nil },
-		"removeItem": func(k any) any { delete(data, toStr(k)); return nil },
-		"clear": func() any {
-			for k := range data {
-				delete(data, k)
-			}
-			return nil
-		},
-		"length": func() any { return float64(len(data)) },
-		"key": func(idx any) any {
-			i, ok := idx.(float64)
-			if !ok {
-				return nil
-			}
-			keys := make([]string, 0, len(data))
-			for k := range data {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			if int(i) < 0 || int(i) >= len(keys) {
-				return nil
-			}
-			return keys[int(i)]
-		},
+	proxy := map[string]any{
+		"length": float64(0),
 	}
+	proxy["getItem"] = vmFunc(func(args ...any) (any, error) {
+		k := toStr(argAt(args, 0))
+		if v, ok := data[k]; ok {
+			return v, nil
+		}
+		return nil, nil
+	})
+	proxy["setItem"] = vmFunc(func(args ...any) (any, error) {
+		data[toStr(argAt(args, 0))] = toStr(argAt(args, 1))
+		proxy["length"] = float64(len(data))
+		return nil, nil
+	})
+	proxy["removeItem"] = vmFunc(func(args ...any) (any, error) {
+		delete(data, toStr(argAt(args, 0)))
+		proxy["length"] = float64(len(data))
+		return nil, nil
+	})
+	proxy["clear"] = vmFunc(func(args ...any) (any, error) {
+		for k := range data {
+			delete(data, k)
+		}
+		proxy["length"] = float64(0)
+		return nil, nil
+	})
+	proxy["key"] = vmFunc(func(args ...any) (any, error) {
+		i, ok := argAt(args, 0).(float64)
+		if !ok {
+			return nil, nil
+		}
+		keys := make([]string, 0, len(data))
+		for k := range data {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if int(i) < 0 || int(i) >= len(keys) {
+			return nil, nil
+		}
+		return keys[int(i)], nil
+	})
+	return proxy
 }
 
 // ─── 纯函数辅助 ──────────────────────────────────────────────────────────────

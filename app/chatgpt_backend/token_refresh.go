@@ -16,7 +16,48 @@ import (
 // tokenRefreshLeadSeconds 在 access_token 到期前 1 小时提前刷新。
 const tokenRefreshLeadSeconds = 3600
 
-var tokenRefreshMu sync.Mutex
+var (
+	tokenRefreshMu      sync.Mutex
+	accountRefreshMapMu sync.Mutex
+	accountRefreshLocks = map[int64]*sync.Mutex{}
+)
+
+// LockAccountRefresh 获取指定存储账号 ID 的刷新互斥锁（后台手动测活/续期与网关 401 自动续期共用，防止并发重放旋转 Refresh Token）。
+func LockAccountRefresh(storeAccountID int64) func() {
+	if storeAccountID <= 0 {
+		tokenRefreshMu.Lock()
+		return tokenRefreshMu.Unlock
+	}
+	accountRefreshMapMu.Lock()
+	mu, ok := accountRefreshLocks[storeAccountID]
+	if !ok {
+		mu = &sync.Mutex{}
+		accountRefreshLocks[storeAccountID] = mu
+	}
+	accountRefreshMapMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// IsTerminalRefreshError 判断续期失败是否属于凭据终态失效（而非代理抖动/网络超时等瞬时故障）。
+func IsTerminalRefreshError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"status=400", "status=401", "status=403",
+		"http 400", "http 401", "http 403",
+		"invalid_grant", "token_revoked", "refresh_token_reused",
+		"account_deactivated", "force login required", "session expired",
+		"missing accesstoken in session", "neither refresh_token nor session_token",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
 
 // tokenNeedsRefresh 判断账号 token 是否已过期或进入提前刷新窗口。
 func tokenNeedsRefresh(token *token_pool.AccessToken) bool {
@@ -53,8 +94,8 @@ func refreshPoolToken(token *token_pool.AccessToken) (*token_pool.AccessToken, e
 		return nil, fmt.Errorf("account has neither refresh_token nor session_token")
 	}
 
-	tokenRefreshMu.Lock()
-	defer tokenRefreshMu.Unlock()
+	unlock := LockAccountRefresh(token.StoreAccountID)
+	defer unlock()
 
 	pool := token_pool.GetAccessTokenPool()
 	// 并发场景：其他请求可能已经完成刷新，直接复用新 token。
@@ -65,7 +106,7 @@ func refreshPoolToken(token *token_pool.AccessToken) (*token_pool.AccessToken, e
 		}
 	}
 
-	if !hasRT && hasST {
+	refreshViaSession := func() (*token_pool.AccessToken, error) {
 		baseURL := strings.TrimRight(strings.TrimSpace(conf.GetApp().ChatGPTBaseUrl), "/")
 		res, err := RefreshAccessTokenViaSession(token.SessionToken, token.DeviceID, baseURL, refreshProxy(token), true)
 		if err != nil {
@@ -85,26 +126,30 @@ func refreshPoolToken(token *token_pool.AccessToken) (*token_pool.AccessToken, e
 			logx.WithContext(context.Background()).Infof("access token refreshed via session: account=%d expires_at=%s", token.AccountIndex, time.Unix(expiresAt, 0).Format("2006-01-02 15:04:05"))
 			return updated, nil
 		}
-		return &token_pool.AccessToken{
-			Token:          "Bearer " + res.AccessToken,
-			ExpiresAt:      expiresAt,
-			SessionToken:   res.SessionToken,
-			DeviceID:       token.DeviceID,
-			AccountIndex:   token.AccountIndex,
-			StoreAccountID: token.StoreAccountID,
-			Proxy:          token.Proxy,
-			PUID:           token.PUID,
-			TeamUserID:     token.TeamUserID,
-		}, nil
+		cp := *token
+		cp.Token = "Bearer " + res.AccessToken
+		cp.ExpiresAt = expiresAt
+		cp.SessionToken = res.SessionToken
+		return &cp, nil
+	}
+
+	if !hasRT && hasST {
+		return refreshViaSession()
 	}
 
 	result, err := oauth.RefreshAccessToken(token.RefreshToken, refreshProxy(token))
 	if err != nil {
 		logx.WithContext(context.Background()).Errorf("refresh access token failed: %+v", err)
+		if hasST {
+			return refreshViaSession()
+		}
 		return nil, err
 	}
 	accessToken := strings.TrimPrefix(strings.TrimSpace(result.AccessToken), "Bearer ")
 	if accessToken == "" {
+		if hasST {
+			return refreshViaSession()
+		}
 		return nil, fmt.Errorf("refresh response missing access_token")
 	}
 	expiresAt := conf.ParseJWTExpiry(accessToken)
@@ -121,28 +166,21 @@ func refreshPoolToken(token *token_pool.AccessToken) (*token_pool.AccessToken, e
 	}
 	now := time.Now()
 	if token.StoreAccountID > 0 {
-		// 管理存储账号：写回 management.json
 		if st := store.Get(); st != nil {
 			_ = st.UpdateAccountTokens(token.StoreAccountID, accessToken, newRefreshToken, result.IDToken, expiresAt)
 		}
 	} else if token.AccountIndex >= 0 {
-		// 持久化失败（如 serverless 无配置文件）不影响内存续期。
 		_ = conf.UpdateAccountTokens(token.AccountIndex, accessToken, newRefreshToken, result.IDToken, now, time.Unix(expiresAt, 0))
 	}
 	if updated := pool.UpdateAccountToken(token.AccountIndex, token.Token, accessToken, expiresAt, newRefreshToken); updated != nil {
 		logx.WithContext(context.Background()).Infof("access token refreshed: account=%d expires_at=%s", token.AccountIndex, time.Unix(expiresAt, 0).Format("2006-01-02 15:04:05"))
 		return updated, nil
 	}
-	// 池可能刚被配置重载重置，返回一个可用的临时副本即可。
-	return &token_pool.AccessToken{
-		Token:        "Bearer " + accessToken,
-		ExpiresAt:    expiresAt,
-		RefreshToken: newRefreshToken,
-		AccountIndex: token.AccountIndex,
-		Proxy:        token.Proxy,
-		PUID:         token.PUID,
-		TeamUserID:   token.TeamUserID,
-	}, nil
+	cp := *token
+	cp.Token = "Bearer " + accessToken
+	cp.ExpiresAt = expiresAt
+	cp.RefreshToken = newRefreshToken
+	return &cp, nil
 }
 
 // refreshProxy 账号代理优先，与业务请求保持一致（回退全局 proxy）。
@@ -173,13 +211,22 @@ func resolvePoolTokenWithSlot(ctx context.Context) (*token_pool.AccessToken, fun
 	if k := store.APIKeyFromContext(ctx); k != nil {
 		groupID = k.GroupID
 	}
-	accessToken, release := pool.AcquireForGroup(groupID)
+	preferredAccountID := store.PreferredAccountIDFromContext(ctx)
+	var accessToken *token_pool.AccessToken
+	var release func()
+	if preferredAccountID > 0 {
+		accessToken, _, release = pool.AcquirePreferredForGroup(groupID, preferredAccountID)
+	} else {
+		accessToken, release = pool.AcquireForGroup(groupID)
+	}
 	if accessToken == nil {
-		// 全部分组账号已过期：尝试取带 refresh_token 的账号续期。
-		accessToken = pool.GetRefreshableAccessTokenForGroup(groupID)
-		release = func() {}
+		// 全部分组账号已过期：尝试取带 refresh_token 或 session_token 的账号续期，并正常占用并发槽。
+		accessToken, release = pool.AcquireRefreshableForGroup(groupID)
 	}
 	if accessToken == nil || accessToken.Token == "" {
+		if release != nil {
+			release()
+		}
 		if until := pool.NextAvailableAtForGroup(groupID); until > 0 {
 			return nil, nil, &token_pool.CooldownError{Until: until}
 		}

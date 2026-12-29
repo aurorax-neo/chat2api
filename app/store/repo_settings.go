@@ -38,6 +38,7 @@ var defaultSettingsMap = map[string]string{
 	"smtp_from_email":                     "",
 	"smtp_from_name":                      "Chat2API",
 	"smtp_use_tls":                        "true",
+	"plugin_store_url":                    "",
 }
 
 func (s *Store) ensureDefaultSettings() error {
@@ -124,6 +125,7 @@ func (s *Store) GetSystemSettings() SystemSettings {
 		SMTPFromEmail:                    m["smtp_from_email"],
 		SMTPFromName:                     m["smtp_from_name"],
 		SMTPUseTLS:                       parseBool(m["smtp_use_tls"]),
+		PluginStoreURL:                   strings.TrimSpace(m["plugin_store_url"]),
 	}
 }
 
@@ -155,7 +157,7 @@ func parseBool(s string) bool {
 
 func parseFloat(s string) float64 {
 	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil || f < 0 {
+	if err != nil || !IsFiniteFloat(f) || f < 0 {
 		return 0
 	}
 	return f

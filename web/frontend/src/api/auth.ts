@@ -41,6 +41,10 @@ export const authApi = {
   forgotPassword: (payload: { email: string; turnstile_token?: string }) =>
     http.post<{ message: string }>('/api/v1/auth/forgot-password', payload, true),
 
-  resetPassword: (payload: { email: string; verify_code: string; new_password: string }) =>
-    http.post<{ message: string }>('/api/v1/auth/reset-password', payload, true),
+  resetPassword: (payload: {
+    email: string
+    verify_code: string
+    new_password: string
+    turnstile_token?: string
+  }) => http.post<{ message: string }>('/api/v1/auth/reset-password', payload, true),
 }

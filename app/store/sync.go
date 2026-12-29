@@ -4,24 +4,58 @@ import (
 	"chat2api/app/conf"
 	"chat2api/app/token_pool"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
-// SyncPool 把管理存储中启用且可调度的 ChatGPT 账号同步到全局 token_pool。
+var poolSyncMu sync.Mutex
+
+// EffectiveDeviceID 返回账号稳定的设备指纹（优先使用导入会话自带的 extra.device_id，
+// 否则按 AccountID / Email / AccessToken 派生确定性 UUID），确保对话、测活、巡检与续期全程一致。
+func (a *Account) EffectiveDeviceID() string {
+	if a == nil {
+		return ""
+	}
+	if dev := strings.TrimSpace(a.Extra["device_id"]); dev != "" {
+		return dev
+	}
+	seed := strings.TrimSpace(a.AccountID)
+	if seed == "" {
+		seed = strings.TrimSpace(a.Email)
+	}
+	if seed == "" {
+		seed = strings.TrimSpace(a.AccessToken)
+	}
+	if seed == "" {
+		return ""
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("chat2api-device:"+seed)).String()
+}
+
+// SyncPool 把管理存储中启用且可调度的 ChatGPT 账号原子同步到全局 token_pool。
 func (s *Store) SyncPool() {
 	if s == nil {
 		return
 	}
+	poolSyncMu.Lock()
+	defer poolSyncMu.Unlock()
+
 	pool := token_pool.GetAccessTokenPool()
 	accounts := s.ListActiveChatGPTAccounts()
 	if len(accounts) == 0 {
-		pool.Reset()
+		pool.ReplaceAll(nil)
 		return
 	}
 	now := time.Now().Unix()
-	pool.Reset()
+	next := make([]*token_pool.AccessToken, 0, len(accounts))
 	for _, a := range accounts {
 		if a == nil || strings.TrimSpace(a.AccessToken) == "" {
+			continue
+		}
+		if a.ProxyID > 0 && strings.TrimSpace(a.ProxyURL) == "" {
+			// Fail-Closed：显式绑定了代理但代理已停用/缺失的账号暂停进入调度池，绝不退回源站 IP 直连
 			continue
 		}
 		expiresAt := a.ExpiresAt
@@ -35,12 +69,13 @@ func (s *Store) SyncPool() {
 		if groupID == 0 && len(a.GroupIDs) > 0 {
 			groupID = a.GroupIDs[0]
 		}
-		pool.AddAccessToken(&token_pool.AccessToken{
+		next = append(next, &token_pool.AccessToken{
 			Token:          "Bearer " + a.AccessToken,
 			ExpiresAt:      expiresAt,
 			RefreshToken:   a.RefreshToken,
 			SessionToken:   a.SessionToken,
-			DeviceID:       strings.TrimSpace(a.Extra["device_id"]),
+			DeviceID:       a.EffectiveDeviceID(),
+			Locale:         strings.TrimSpace(a.Extra["locale"]),
 			AccountIndex:   int(a.ID),
 			StoreAccountID: a.ID,
 			GroupID:        groupID,
@@ -53,6 +88,7 @@ func (s *Store) SyncPool() {
 			CanUseAt:       a.RateLimitedUntil,
 		})
 	}
+	pool.ReplaceAll(next)
 }
 
 func resolveTeam(a Account) string {

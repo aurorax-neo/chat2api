@@ -3,6 +3,7 @@ package chatgpt_backend
 import (
 	"chat2api/app/browserfp"
 	"chat2api/app/common"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,12 +18,13 @@ import (
 
 // ProbeOptions 描述测活请求的可选浏览器身份上下文，避免裸请求触发风控/会话吊销。
 type ProbeOptions struct {
-	BaseURL    string
-	Proxy      string
-	DeviceID   string
-	TeamUserID string
-	PUID       string
-	Locale     string
+	BaseURL      string
+	Proxy        string
+	DeviceID     string
+	TeamUserID   string
+	PUID         string
+	Locale       string
+	SessionToken string
 }
 
 // ProbeError 表示上游测活返回非 200 状态时的结构化错误。
@@ -119,21 +121,31 @@ func ProbeAccountWithOptions(accessToken string, opts ProbeOptions) (bool, error
 	if baseURL == "" {
 		baseURL = "https://chatgpt.com"
 	}
-	client := tls_client.NewClient(tls_client.NewClientOptions(20, common.GetClientProfile()))
-	if client == nil {
+	if _, err := common.ValidateURLForSSRF(context.Background(), baseURL); err != nil {
+		return false, err
+	}
+	proxyRaw := strings.TrimSpace(opts.Proxy)
+	if proxyRaw != "" {
+		if _, err := common.ValidateProxyURL(context.Background(), proxyRaw); err != nil {
+			return false, err
+		}
+	}
+	rawClient := tls_client.NewClient(tls_client.NewClientOptions(20, common.GetClientProfile()))
+	if rawClient == nil {
 		return false, fmt.Errorf("http client is nil")
 	}
-	if strings.TrimSpace(opts.Proxy) != "" {
-		if err := client.SetProxy(strings.TrimSpace(opts.Proxy)); err != nil {
+	if proxyRaw != "" {
+		if err := rawClient.SetProxy(proxyRaw); err != nil {
 			return false, err
 		}
 	}
 
 	authHeader := "Bearer " + token
-	deviceID, sessionID := resolveIdentity(authHeader)
+	deviceID, _ := resolveIdentity(authHeader)
 	if customDev := strings.TrimSpace(opts.DeviceID); customDev != "" {
 		deviceID = customDev
 	}
+	var client tls_client_httpi.TCHI = trackHTTPClientForOrigin(rawClient, cookieBucketKey(0, deviceID, proxyRaw), baseURL)
 	locale := strings.TrimSpace(opts.Locale)
 	if locale == "" {
 		locale = "zh-CN"
@@ -148,7 +160,7 @@ func ProbeAccountWithOptions(accessToken string, opts ProbeOptions) (bool, error
 
 	headers := tls_client_httpi.Headers{}
 	headers.Set("accept", "*/*")
-	headers.Set("accept-language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+	headers.Set("accept-language", acceptLanguageForLocale(locale))
 	headers.Set("oai-language", locale)
 	headers.Set("referer", baseURL+"/")
 	headers.Set("priority", "u=1, i")
@@ -159,10 +171,13 @@ func ProbeAccountWithOptions(accessToken string, opts ProbeOptions) (bool, error
 	headers.Set("sec-fetch-mode", "cors")
 	headers.Set("sec-fetch-site", "same-origin")
 	headers.Set("user-agent", common.GetUa())
+	headers.Set("originator", "Codex Browser")
+	headers.Set("x-openai-web-frontend", "codex_webview")
+	headers.Set("x-openai-codex-window-type", "browser")
+	headers.Set("x-openai-rate-limit-join-workspace", "1")
+	headers.Set("x-openai-rejoin-pro-cta", "1")
 	headers.Set("oai-device-id", deviceID)
 	headers.Set("oai-did", deviceID)
-	headers.Set("oai-session-id", sessionID)
-	headers.Set("oai-client-version", browserfp.AppVersion)
 	headers.Set("oai-client-session", browserfp.ClientSessionHeaderValue())
 	headers.Set("authorization", authHeader)
 	if teamID := strings.TrimSpace(opts.TeamUserID); teamID != "" {
@@ -175,6 +190,9 @@ func ProbeAccountWithOptions(accessToken string, opts ProbeOptions) (bool, error
 	}
 	if puid := strings.TrimSpace(opts.PUID); puid != "" {
 		cookies = cookies.Append(&http.Cookie{Name: "_puid", Value: puid})
+	}
+	if sess := strings.TrimSpace(opts.SessionToken); sess != "" {
+		cookies = append(cookies, sessionCookies(sess)...)
 	}
 
 	resp, err := client.Request(tls_client_httpi.GET, targetURL, headers, cookies, nil)
@@ -207,14 +225,27 @@ func RefreshAccessTokenViaSession(sessionToken, deviceID, baseURL, proxy string,
 	if baseURL == "" {
 		baseURL = "https://chatgpt.com"
 	}
-	client := tls_client.NewClient(tls_client.NewClientOptions(20, common.GetClientProfile()))
-	if client == nil {
-		return nil, fmt.Errorf("http client init failed")
+	if _, err := common.ValidateURLForSSRF(context.Background(), baseURL); err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(proxy) != "" {
-		if err := client.SetProxy(strings.TrimSpace(proxy)); err != nil {
+	proxyRaw := strings.TrimSpace(proxy)
+	if proxyRaw != "" {
+		if _, err := common.ValidateProxyURL(context.Background(), proxyRaw); err != nil {
 			return nil, fmt.Errorf("invalid proxy: %w", err)
 		}
+	}
+	rawClient := tls_client.NewClient(tls_client.NewClientOptions(20, common.GetClientProfile()))
+	if rawClient == nil {
+		return nil, fmt.Errorf("http client init failed")
+	}
+	if proxyRaw != "" {
+		if err := rawClient.SetProxy(proxyRaw); err != nil {
+			return nil, fmt.Errorf("invalid proxy: %w", err)
+		}
+	}
+	var client tls_client_httpi.TCHI = rawClient
+	if dev := strings.TrimSpace(deviceID); dev != "" {
+		client = trackHTTPClientForOrigin(rawClient, cookieBucketKey(0, dev, proxyRaw), baseURL)
 	}
 
 	endpoint := baseURL + "/api/auth/session"
@@ -226,6 +257,10 @@ func RefreshAccessTokenViaSession(sessionToken, deviceID, baseURL, proxy string,
 	headers.Set("accept", "*/*")
 	headers.Set("accept-language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
 	headers.Set("referer", baseURL+"/")
+	if dev := strings.TrimSpace(deviceID); dev != "" {
+		headers.Set("oai-device-id", dev)
+		headers.Set("oai-did", dev)
+	}
 	headers.Set("priority", "u=1, i")
 	headers.Set("sec-ch-ua", `"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158"`)
 	headers.Set("sec-ch-ua-mobile", "?0")
@@ -234,9 +269,11 @@ func RefreshAccessTokenViaSession(sessionToken, deviceID, baseURL, proxy string,
 	headers.Set("sec-fetch-mode", "cors")
 	headers.Set("sec-fetch-site", "same-origin")
 	headers.Set("user-agent", common.GetUa())
+	// 对齐线上前端会话查询请求（bundle dzDf）：带 target path/route 头。
+	headers.Set("x-openai-target-path", "/api/auth/session")
+	headers.Set("x-openai-target-route", "/api/auth/session")
 
-	var cookies tls_client_httpi.Cookies
-	cookies = cookies.Append(&http.Cookie{Name: "__Secure-next-auth.session-token", Value: sess})
+	cookies := sessionCookies(sess)
 	if dev := strings.TrimSpace(deviceID); dev != "" {
 		cookies = cookies.Append(&http.Cookie{Name: "oai-did", Value: dev})
 	}
