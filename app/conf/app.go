@@ -116,11 +116,14 @@ type chatgpt struct {
 	IdToken      string `yaml:"id_token"`
 	AccessToken  string `yaml:"access_token"`
 	RefreshToken string `yaml:"refresh_token"`
+	SessionToken string `yaml:"session_token"`
 	// AccountId 映射为 Chatgpt-Account-Id（Team workspace）。
 	AccountId string `yaml:"account_id"`
 	// TeamUserID 可选别名；非空时优先于 account_id。
 	TeamUserID  string `yaml:"team_user_id"`
 	PUID        string `yaml:"puid"`
+	DeviceID    string `yaml:"device_id"`
+	Locale      string `yaml:"locale"`
 	LastRefresh string `yaml:"last_refresh"`
 	Email       string `yaml:"email"`
 	Type        string `yaml:"type"`

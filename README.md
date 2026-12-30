@@ -126,7 +126,29 @@ docker build -t chat2api:latest .
 
 升级时保留 `conf/`（含 `management.db` 与已安装插件目录 `conf/plugins/`）和 `logs/` 挂载卷即可无损升级。
 
-### 4. 获取初始管理员凭据并登录控制台
+### 4. Vercel Serverless 无状态网关部署
+
+仓库已内置面向 Vercel 的专用无状态适配（[vercel.json](vercel.json)、[.vercelignore](.vercelignore)、[api/index.go](api/index.go) 与 [app/router/serverless.go](app/router/serverless.go)）：
+
+- **安全收敛与防白嫖**：
+  - 自动跳过只读 SQLite 初始化，**关闭 `/api/v1/*` 管理接口（返回 `503`）且不挂载 Vue 登录后台**，避免暴露报错登录页与攻击面。
+  - `/v1/*` 采用 **Fail-Closed + 常量时间比对**：未配置 `AUTH_TOKENS` 时默认拒绝全部 `/v1/*` 请求（`401`）；`ALLOW_DIRECT_JWT` 默认关闭，防止外人拿自己的 ChatGPT JWT 蹭用你的 Vercel 节点。
+  - 默认下发 `X-Robots-Tag: noindex, nofollow`、`/robots.txt`（`Disallow: /`）及安全响应头；设置 `VERCEL_HIDE_INDEX=true` 可将根路径 `/` 也隐藏为 `404`。
+- **开启 Fluid Compute 长流式支持**：[vercel.json](vercel.json) 已启用 `"fluid": true` 与 `maxDuration: 300`，适配长推理 SSE 流式响应。
+- **在 Vercel 项目 Settings → Environment Variables 中配置**：
+  - `AUTH_TOKENS`（**必填**）：客户端调用 `/v1/*` 所需的私有密钥，多个可用逗号分隔，例如 `sk-your-long-random-secret`。
+  - `CHATGPT_ACCOUNTS_JSON` 或 `CHATGPT_ACCOUNTS_JSON_B64`（推荐）：直接填入 `chatgpt.com/api/auth/session` JSON（单条、数组或 NDJSON，支持 `accessToken` / `sessionToken` / `refreshToken` / `account` / `statsigContext` / `proxy` / `puid`），或先压缩成单行 Base64 避免环境变量转义问题：
+    ```bash
+    # 将 session.json 转为单行 Base64，粘贴到 CHATGPT_ACCOUNTS_JSON_B64
+    base64 < session.json | tr -d '\n'
+    ```
+  - `CHATGPT_ACCESS_TOKENS`（可选）：仅传入原始 ChatGPT Access Token（逗号或换行分隔）。
+  - `PROXY`（可选）：上游出站代理 URL（如 `http://user:pass@host:port`）。
+  - `VERCEL_HIDE_INDEX`（可选）：设为 `true` 时根路径 `/` 直接返回 `404`（极致隐身）。
+
+> **Vercel 模式限制**：Serverless 为无状态环境，不包含多用户控制台、持久化配额计费、本地子进程插件或后台巡检，且受 Vercel 单次请求体 4.5 MB 上限约束；如需完整管理后台与插件系统，请使用上方的 Docker / 独立二进制部署。
+
+### 5. 获取初始管理员凭据并登录控制台（本地 / Docker）
 
 首次启动时会自动初始化 SQLite 数据库（默认 `conf/management.db`）与默认分组 `default`（`chatgpt` 平台）：
 
@@ -150,7 +172,7 @@ docker build -t chat2api:latest .
 | `MAX_CONTINUE_COUNT` | — | 流式对话被截断时的最大自动续写次数 |
 | `CHAT2API_SSE_DEBUG` | `0` | 设为 `1` 时将上游原始 SSE 落盘便于排查（路径可通过 `CHAT2API_SSE_DEBUG_FILE` 指定） |
 
-> Vercel / Serverless 运行时还会额外读取 `VERCEL_CONFIG_FILE`、`AUTH_TOKENS` / `ACCESS_TOKENS`、`ACCESS_TOKEN_PREFIX(ES)`、`CHATGPT_ACCESS_TOKENS`、`PROXY`、`CHATGPT_BASE_URL`、`LOG_LEVEL`；本地与 Docker 运行以 YAML + SQLite 为准。
+> Vercel / Serverless 运行时还会额外读取 `AUTH_TOKENS` / `ACCESS_TOKENS`、`CHATGPT_ACCOUNTS_JSON`、`CHATGPT_ACCOUNTS_JSON_B64`、`CHATGPT_ACCESS_TOKENS`、`VERCEL_HIDE_INDEX`、`VERCEL_CONFIG_FILE`、`ACCESS_TOKEN_PREFIX(ES)`、`ALLOW_DIRECT_JWT`、`PROXY`、`CHATGPT_BASE_URL`、`CORS_ALLOWED_ORIGINS`、`LOG_LEVEL`；本地与 Docker 运行以 YAML + SQLite 为准。
 
 ---
 

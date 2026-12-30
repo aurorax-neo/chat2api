@@ -5,6 +5,7 @@ import (
 	"chat2api/app/common"
 	"chat2api/app/conf"
 	"chat2api/app/store"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -494,10 +495,11 @@ func V1Auth(c *gin.Context) {
 		}
 	}
 
-	// 2) 无盘 Serverless 降级回退：当 SQLite 未初始化时允许旧版 conf.Auth.AccessTokens
+	// 2) 无盘 Serverless 降级回退：当 SQLite 未初始化时允许旧版 conf.Auth.AccessTokens（常量时间比对防计时攻击）
 	if store.Get() == nil && localToken != "" {
 		for _, tok := range appConf.Auth.AccessTokens {
-			if strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(tok), "Bearer ")) == localToken {
+			candidate := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(tok), "Bearer "))
+			if candidate != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(localToken)) == 1 {
 				c.Next()
 				return
 			}

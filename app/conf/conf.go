@@ -235,6 +235,9 @@ func normalizeConfigInternal(cfg *app, triggerHook bool) {
 			Token:        "Bearer " + token,
 			ExpiresAt:    expiresAt,
 			RefreshToken: strings.TrimSpace(account.RefreshToken),
+			SessionToken: strings.TrimSpace(account.SessionToken),
+			DeviceID:     strings.TrimSpace(account.DeviceID),
+			Locale:       strings.TrimSpace(account.Locale),
 			AccountIndex: index,
 			Proxy:        strings.TrimSpace(account.Proxy),
 			PUID:         account.ResolvePUID(),
@@ -466,7 +469,7 @@ func InitServerless(ctx context.Context) func(context.Context) {
 			logx.WithContext(ctx).Fatalf("parse config failed: %+v", err)
 		}
 	}
-	applyEnvOverrides(&next)
+	applyEnvOverrides(ctx, &next)
 	next.Auth.AccessTokens = nonEmptyAuthTokens(next.Auth.AccessTokens)
 	normalizeConfig(&next)
 	if err := logx.Configure(next.LogLevel, next.LogPath, ""); err != nil {
@@ -474,12 +477,15 @@ func InitServerless(ctx context.Context) func(context.Context) {
 	}
 	setApp(next)
 	logCurrentAuth(ctx, next)
+	if len(next.Auth.AccessTokens) == 0 && !next.HasAccessTokenPrefix() && !next.EffectiveAllowDirectJWT() {
+		logx.WithContext(ctx).Warnf("serverless gateway locked (fail-closed): no AUTH_TOKENS configured; all /v1/* requests will return 401")
+	}
 	return func(context.Context) {
 		logx.CloseOutput()
 	}
 }
 
-func applyEnvOverrides(cfg *app) {
+func applyEnvOverrides(ctx context.Context, cfg *app) {
 	if value := strings.TrimSpace(os.Getenv("AUTH_TOKENS")); value != "" {
 		cfg.Auth.AccessTokens = splitEnvList(value)
 	}
@@ -495,6 +501,22 @@ func applyEnvOverrides(cfg *app) {
 	if value := strings.TrimSpace(os.Getenv("CHATGPT_ACCESS_TOKENS")); value != "" {
 		for _, token := range splitEnvList(value) {
 			cfg.ChatGPTs = append(cfg.ChatGPTs, chatgpt{AccessToken: token})
+		}
+	}
+	if value := strings.TrimSpace(os.Getenv("CHATGPT_ACCOUNTS_JSON")); value != "" {
+		if accounts, err := parseServerlessAccountsJSON(value); err != nil {
+			logx.WithContext(ctx).Errorf("parse CHATGPT_ACCOUNTS_JSON failed: %v", err)
+		} else {
+			cfg.ChatGPTs = append(cfg.ChatGPTs, accounts...)
+		}
+	}
+	if value := strings.TrimSpace(os.Getenv("CHATGPT_ACCOUNTS_JSON_B64")); value != "" {
+		if decoded, err := decodeBase64Env(value); err != nil {
+			logx.WithContext(ctx).Errorf("decode CHATGPT_ACCOUNTS_JSON_B64 failed: %v", err)
+		} else if accounts, perr := parseServerlessAccountsJSON(decoded); perr != nil {
+			logx.WithContext(ctx).Errorf("parse CHATGPT_ACCOUNTS_JSON_B64 failed: %v", perr)
+		} else {
+			cfg.ChatGPTs = append(cfg.ChatGPTs, accounts...)
 		}
 	}
 	if value := strings.TrimSpace(os.Getenv("PROXY")); value != "" {
