@@ -1,8 +1,12 @@
 package browserfp
 
 import (
-	"math/rand"
+	cryptorand "crypto/rand"
+	"encoding/binary"
+	mathrand "math/rand"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,19 +42,17 @@ func LanguageSlices() [][]string {
 
 // ─── 通用数据池 ──────────────────────────────────────────────────────────
 
-// UserAgents 真实 Chrome UA 池。
+// UserAgents 与 Chrome 158 TLS profile 对齐的桌面 UA 池。
+// 来源: 2026-12-18 chatgpt.com HAR (Codex WebView),UA 与 sec-ch-ua v="158" 同步。
 var UserAgents = []string{
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
 }
 
 // Languages 浏览器 navigator.languages 组合。
+// zh-CN 条目对齐抓包: navigator.language=zh-CN, navigator.languages="zh-CN,en-US,zh,en"。
 var Languages = []Language{
+	{"zh-CN", "zh-CN,en-US,zh,en"},
 	{"en-US", "en-US,en"},
-	{"zh-CN", "zh-CN,zh"},
 	{"en-GB", "en-GB,en"},
 	{"ja", "ja,en"},
 	{"de", "de,en"},
@@ -59,67 +61,101 @@ var Languages = []Language{
 	{"ko", "ko,en"},
 }
 
-// Platforms 浏览器 navigator.platform 值。
-var Platforms = []string{"Win32", "Win32", "MacIntel", "Linux x86_64", "Linux armv8l", "Linux i686"}
+// Platforms 当前启用的 Chrome 158 平台。
+var Platforms = []string{"Win32"}
 
-// DocumentKeys document 上 own-enumerable 属性名池。
+// DocumentKeys document 上 own-enumerable 属性名池 (Object.keys(document))。
+// 抓包实测值只有 React 注入的两个 key,这里保留实测样本 + 同类变体。
 var DocumentKeys = []string{
-	"_reactListening8in7sfyhjvp", "_reactListeningo743lnnpvdg",
-	"_reactContainer$5pyziap1brc", "__reactContainer$b63yiita51i",
-	"location", "cookie", "referrer", "currentScript", "body", "head", "documentElement",
+	"_reactListeningb9wwgegwca",
+	"_reactListening8in7sfyhjvp",
+	"_reactListeningo743lnnpvdg",
+	"__reactContainer$5vjxjncu11",
+	"__reactContainer$5pyziap1brc",
 }
 
-// WindowKeys window 全局属性名池。
+// WindowKeys window 全局 own-enumerable 属性名池 (Object.keys(window))。
+// 实测样本: onseeking / location / onended / prompt / onpointermove。
 var WindowKeys = []string{
-	"onchange", "onclick", "onload", "onerror", "onresize",
-	"onmouseover", "onmouseout", "onfocus", "onblur", "onscroll",
-	"onkeydown", "onkeyup", "onkeypress",
-	"requestIdleCallback", "requestAnimationFrame", "setTimeout",
-	"fetch", "console", "Promise", "Map", "Set", "WeakMap", "WeakSet",
-	"crypto", "performance", "navigator", "document", "location", "history",
-	"localStorage", "sessionStorage", "indexedDB",
-	"Image", "XMLHttpRequest", "FormData", "Headers", "Request", "Response",
-	"alert", "confirm", "prompt", "close", "focus", "blur",
-	"addEventListener", "removeEventListener", "dispatchEvent",
-	"scrollTo", "scrollBy", "scroll", "matchMedia", "getComputedStyle",
-	"getSelection", "find", "stop", "open", "print", "captureEvents",
-	"releaseEvents", "queueMicrotask", "reportError", "structuredClone",
-	"isSecureContext", "crossOriginIsolated", "originAgentCluster",
-	"speechSynthesis", "MediaSource", "Blob", "File", "FileReader",
-	"Atomics", "SharedArrayBuffer", "WebAssembly", "BigInt", "Symbol", "Proxy",
+	"onseeking", "location", "onended", "prompt", "onpointermove",
+	"onfocus", "onblur", "onchange", "onclick", "onload", "onerror", "onresize",
+	"onmouseover", "onmouseout", "onscroll", "onkeydown", "onkeyup", "onkeypress",
+	"onpointerdown", "onpointerup", "onpointerover", "onpointerout", "onpointerenter",
+	"onpointerleave", "onmousedown", "onmouseup", "onmousemove", "onwheel",
+	"onpause", "onplay", "onplaying", "onwaiting", "ontimeupdate", "onvolumechange",
+	"oncontextmenu", "ondrag", "ondragend", "ondragenter", "ondragleave",
+	"ondragover", "ondragstart", "ondrop", "onsubmit", "onreset", "onselect",
+	"onanimationend", "onanimationiteration", "onanimationstart",
+	"ontransitionrun", "ontransitionstart", "ontransitionend", "ontransitioncancel",
 }
 
-// NavigatorProbes "X in navigator" 探测格式。
+// NavigatorProbes navigator 原型 own-key 探测,格式与 SDK 完全一致:
+//
+//	`${key}\u2212${String(navigator[key])}`
+//
+// 注意分隔符是 U+2212 (MINUS SIGN),不是 ASCII '-'。
 var NavigatorProbes = []string{
-	"windowControlsOverlay−[object WindowControlsOverlay]",
-	"geolocation−[object Geolocation]",
-	"clipboard−[object Clipboard]",
-	"mediaDevices−[object MediaDevices]",
-	"permissions−[object Permissions]",
-	"bluetooth−[object Bluetooth]",
-	"usb−[object USB]",
-	"serial−[object Serial]",
-	"hid−[object HID]",
-	"presentation−[object Presentation]",
-	"credentials−[object CredentialsContainer]",
+	"devicePosture\u2212[object DevicePosture]",
+	"productSub\u221220030107",
+	"permissions\u2212[object Permissions]",
+	"requestMediaKeySystemAccess\u2212function requestMediaKeySystemAccess() { [native code] }",
+	"vibrate\u2212function vibrate() { [native code] }",
+	"geolocation\u2212[object Geolocation]",
+	"clipboard\u2212[object Clipboard]",
+	"mediaDevices\u2212[object MediaDevices]",
+	"windowControlsOverlay\u2212[object WindowControlsOverlay]",
+	"credentials\u2212[object CredentialsContainer]",
+	"bluetooth\u2212[object Bluetooth]",
+	"usb\u2212[object USB]",
+	"serial\u2212[object Serial]",
+	"hid\u2212[object HID]",
+	"presentation\u2212[object Presentation]",
+	"storage\u2212[object StorageManager]",
+	"serviceWorker\u2212[object ServiceWorkerContainer]",
+	"mediaCapabilities\u2212[object MediaCapabilities]",
+	"mediaSession\u2212[object MediaSession]",
+	"keyboard\u2212[object Keyboard]",
+	"locks\u2212[object LockManager]",
+	"gpu\u2212[object GPU]",
+	"userActivation\u2212[object UserActivation]",
+	"scheduling\u2212[object Scheduling]",
+	"vendorSub\u2212", "product\u2212Gecko", "vendor\u2212Google Inc.",
+	"appCodeName\u2212Mozilla", "appName\u2212Netscape", "platform\u2212Win32",
+	"webdriver\u2212false", "cookieEnabled\u2212true", "onLine\u2212true",
+	"doNotTrack\u2212null", "pdfViewerEnabled\u2212true", "maxTouchPoints\u22120",
 }
 
-// ScriptURLs sentinel SDK 脚本 URL 池。
-// 浏览器中 hPt(Array.from(document.scripts).map(e=>e?.src).filter(e=>e))
-// 会随机选一个 script URL。
+// ScriptURLs document.scripts 里的真实 script src 池,
+// SDK 会从中随机挑一个写进 fingerprint[5]。
 var ScriptURLs = []string{
-	"https://chatgpt.com/backend-api/sentinel/sdk.js",
-	"https://chatgpt.com/sentinel/20260423af3c/sdk.js",
+	"https://chatgpt.com/cdn-cgi/challenge-platform/scripts/jsd/api.js?onload=jsdOnload",
+	"https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/router-entry-0d444d1859c31c3d1002433b5ee9f2d04cb56ef40ba73222405a2bef3ff3ef7f.js",
+	"https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/344106.a4bd1166aa.js",
+	"https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/405789.5537a969b2.js",
+	"https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/412512.3f4ce09c2d.js",
 }
 
-// DefaultBuildID 当前 chatgpt.com 的 data-build 属性。
-const DefaultBuildID = "prod-dbbd612ddb47498515c3eecf8579bcafa0066e07"
+// DefaultBuildID 是 document.documentElement[data-build] / script src 中
+// `c/<hash>/_` 提取的构建号 (40 位 hex)。2026-12-28 线上首页实测值。
+const DefaultBuildID = "9f9b793aa0fcd910ec1f7d0cc7a24f55097c4258"
 
-// VendorForPlatform 返回给定平台的 navigator.vendor 值。
-func VendorForPlatform(platform string) string {
-	if platform == "MacIntel" {
-		return "Apple Computer, Inc."
-	}
+// AppVersion 前端 package 版本号 (遥测 version / user_agent_app_version)。
+// 2026-12-28 线上 client-bootstrap statsigPayload.user.appVersion 实测值。
+const AppVersion = "26.1227.91201"
+
+// WebDeployment / DeploymentTrack / WebFrontend 是遥测上下文字段。
+const (
+	WebDeployment   = "codex-web"
+	DeploymentTrack = "stable"
+	WebFrontend     = "codex_webview"
+	ServiceName     = "chatgpt-web-merge"
+	EnvName         = "prod"
+	// ClientSessionIDKey 是前端 telemetry 会话 id 的 localStorage key 语义占位。
+	ClientSessionIDKey = "client_session_id"
+)
+
+// VendorForPlatform 返回 Chrome 的 navigator.vendor 值。
+func VendorForPlatform(string) string {
 	return "Google Inc."
 }
 
@@ -127,11 +163,13 @@ func VendorForPlatform(platform string) string {
 
 // Profile 浏览器指纹配置。
 type Profile struct {
+	UserAgent             string
 	WebGLUnmaskedRenderer string
 	WebGLUnmaskedVendor   string
 	Language              string
 	BuildID               string
 	Platform              string
+	Timezone              string
 	ScreenWidth           int
 	ScreenHeight          int
 	ScreenAvailHeight     int
@@ -145,75 +183,189 @@ type Profile struct {
 	DevicePixelRatio      float64
 }
 
+type screenProfile struct {
+	width      int
+	height     int
+	availInset int
+	pixelRatio float64
+}
+
+type deviceProfile struct {
+	userAgent           string
+	platform            string
+	language            Language
+	timezone            string
+	screens             []screenProfile
+	hardwareConcurrency []int
+	deviceMemory        []int
+	jsHeapSizeLimit     []int64
+}
+
+var deviceProfiles = []deviceProfile{
+	{
+		userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+		platform:  "Win32",
+		language:  Language{"zh-CN", "zh-CN,en-US,zh,en"},
+		timezone:  "Asia/Shanghai",
+		screens: []screenProfile{
+			{1920, 1080, 40, 1.0},
+			{1920, 1080, 40, 1.25},
+			{2560, 1440, 40, 1.0},
+			{1536, 864, 40, 1.25},
+			{1366, 768, 40, 1.0},
+		},
+		// 抓包实测: navigator.hardwareConcurrency=12, jsHeapSizeLimit=4395630592
+		hardwareConcurrency: []int{12, 8, 16, 24},
+		deviceMemory:        []int{8, 4},
+		jsHeapSizeLimit:     []int64{4_395_630_592, 4_294_967_296, 2_147_483_648},
+	},
+}
+
 // ─── 全局单例 ──────────────────────────────────────────────────────────────
 
-var current *Profile
+var (
+	current  atomic.Pointer[Profile]
+	initOnce sync.Once
+)
 
 // Init 启动时调用一次，生成全局唯一的 Profile。
-func Init() { current = Generate(nil) }
-
-// Get 返回全局唯一的 Profile。
-func Get() *Profile {
-	if current == nil {
-		Init()
-	}
-	return current
+func Init() {
+	initOnce.Do(func() {
+		current.Store(Generate(nil))
+	})
 }
 
-// Generate 从真实数据池中随机生成 Profile。
-func Generate(rng *rand.Rand) *Profile {
+// Get 返回全局唯一 Profile 的副本。未显式初始化时会惰性初始化。
+func Get() *Profile {
+	Init()
+	profile := current.Load()
+	if profile == nil {
+		profile = Generate(nil)
+		current.Store(profile)
+	}
+	clone := *profile
+	return &clone
+}
+
+// Generate 从成套设备画像中随机生成 Profile。
+func Generate(rng *mathrand.Rand) *Profile {
+	return generateAt(rng, time.Now())
+}
+
+func generateAt(rng *mathrand.Rand, now time.Time) *Profile {
 	if rng == nil {
-		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+		rng = newRand()
 	}
 
-	// 上游风控对齐：默认偏英文桌面 Chrome，减少中文 locale / 移动平台噪声。
-	lang := Languages[0] // en-US
-	for _, item := range Languages {
-		if item.Code == "en-US" {
-			lang = item
-			break
-		}
-	}
-	platform := "Win32"
-	sr := screenResolutions[rng.Intn(len(screenResolutions))]
-	sw, sh := sr[0]+rng.Intn(101)-50, sr[1]+rng.Intn(101)-50
-	if sw < 1024 {
-		sw = 1024
-	}
-	if sh < 600 {
-		sh = 600
-	}
-
-	vendorIdx := rng.Intn(len(webglUnmaskedVendors))
+	device := deviceProfiles[rng.Intn(len(deviceProfiles))]
+	screen := device.screens[rng.Intn(len(device.screens))]
+	webGLVendor, webGLRenderer := pickWebGL(rng, device.platform)
 
 	return &Profile{
-		WebGLUnmaskedVendor:   webglUnmaskedVendors[vendorIdx],
-		WebGLUnmaskedRenderer: webglUnmaskedRenderersMap[vendorIdx][rng.Intn(len(webglUnmaskedRenderersMap[vendorIdx]))],
-
-		Language: lang.Code,
-		BuildID:  DefaultBuildID,
-		Platform: platform,
-
-		ScreenWidth:       sw,
-		ScreenHeight:      sh,
-		ScreenAvailHeight: sh - (20 + rng.Intn(40)),
-		ScreenColorDepth:  24,
-
-		HardwareConcurrency: pickInt(rng, []int{4, 8, 12, 16, 20, 24, 32}),
-		DeviceMemory:        pickInt(rng, []int{4, 8, 16, 32}),
-		JSHeapSizeLimit:     pickInt64(rng, []int64{2_147_483_648, 4_294_967_296, 8_589_934_592, 17_179_869_184}),
-
-		NetworkDownlink: networkDownlinks[rng.Intn(len(networkDownlinks))],
-		NetworkRTT:      networkRTTs[rng.Intn(len(networkRTTs))],
-
-		DevicePixelRatio: devicePixelRatios[rng.Intn(len(devicePixelRatios))],
-
-		TimezoneOffset: (rng.Intn(23) - 12) * 60,
+		UserAgent:             device.userAgent,
+		WebGLUnmaskedVendor:   webGLVendor,
+		WebGLUnmaskedRenderer: webGLRenderer,
+		Language:              device.language.Code,
+		BuildID:               DefaultBuildID,
+		Platform:              device.platform,
+		Timezone:              device.timezone,
+		ScreenWidth:           screen.width,
+		ScreenHeight:          screen.height,
+		ScreenAvailHeight:     screen.height - screen.availInset,
+		ScreenColorDepth:      24,
+		HardwareConcurrency:   pickInt(rng, device.hardwareConcurrency),
+		DeviceMemory:          pickInt(rng, device.deviceMemory),
+		JSHeapSizeLimit:       pickInt64(rng, device.jsHeapSizeLimit),
+		NetworkDownlink:       pickFloat(rng, networkDownlinks, 10),
+		NetworkRTT:            pickRealisticRTT(rng),
+		TimezoneOffset:        timezoneOffsetMinutes(device.timezone, now),
+		DevicePixelRatio:      screen.pixelRatio,
 	}
 }
 
-// ─── 内部辅助 ──────────────────────────────────────────────────────────────
+func newRand() *mathrand.Rand {
+	var seedBytes [8]byte
+	if _, err := cryptorand.Read(seedBytes[:]); err == nil {
+		return mathrand.New(mathrand.NewSource(int64(binary.LittleEndian.Uint64(seedBytes[:]))))
+	}
+	return mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
+}
 
-func pickStr(rng *rand.Rand, opts []string) string { return opts[rng.Intn(len(opts))] }
-func pickInt(rng *rand.Rand, opts []int) int       { return opts[rng.Intn(len(opts))] }
-func pickInt64(rng *rand.Rand, opts []int64) int64 { return opts[rng.Intn(len(opts))] }
+func pickWebGL(rng *mathrand.Rand, platform string) (string, string) {
+	type candidate struct {
+		vendor   string
+		renderer string
+	}
+
+	candidates := make([]candidate, 0, 32)
+	for vendorIndex, vendor := range webglUnmaskedVendors {
+		if vendorIndex >= len(webglUnmaskedRenderersMap) {
+			break
+		}
+		for _, renderer := range webglUnmaskedRenderersMap[vendorIndex] {
+			if webGLMatchesPlatform(platform, renderer) {
+				candidates = append(candidates, candidate{vendor: vendor, renderer: renderer})
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return "Google Inc. (Google)", "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+	}
+	selected := candidates[rng.Intn(len(candidates))]
+	return selected.vendor, selected.renderer
+}
+
+func webGLMatchesPlatform(platform, renderer string) bool {
+	switch platform {
+	case "Win32":
+		return strings.Contains(renderer, "Direct3D11") || strings.Contains(renderer, "SwiftShader")
+	case "MacIntel":
+		return strings.Contains(renderer, "Metal Renderer")
+	case "Linux x86_64":
+		return strings.Contains(renderer, "Mesa ") ||
+			strings.Contains(renderer, "radeonsi") ||
+			strings.Contains(renderer, "NVIDIA Corporation")
+	default:
+		return false
+	}
+}
+
+func timezoneOffsetMinutes(timezone string, now time.Time) int {
+	location, err := time.LoadLocation(timezone)
+	if err != nil {
+		return -480
+	}
+	_, offsetSeconds := now.In(location).Zone()
+	return -offsetSeconds / 60
+}
+
+func pickRealisticRTT(rng *mathrand.Rand) int {
+	candidates := make([]int, 0, len(networkRTTs))
+	for _, rtt := range networkRTTs {
+		if rtt >= 50 && rtt <= 1000 {
+			candidates = append(candidates, rtt)
+		}
+	}
+	return pickInt(rng, candidates)
+}
+
+func pickFloat(rng *mathrand.Rand, opts []float64, fallback float64) float64 {
+	if len(opts) == 0 {
+		return fallback
+	}
+	return opts[rng.Intn(len(opts))]
+}
+
+func pickInt(rng *mathrand.Rand, opts []int) int {
+	if len(opts) == 0 {
+		return 0
+	}
+	return opts[rng.Intn(len(opts))]
+}
+
+func pickInt64(rng *mathrand.Rand, opts []int64) int64 {
+	if len(opts) == 0 {
+		return 0
+	}
+	return opts[rng.Intn(len(opts))]
+}

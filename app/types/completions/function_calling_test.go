@@ -244,3 +244,21 @@ func TestStripFunctionCallXMLKeepsAnswerText(t *testing.T) {
 func intPtr(value int) *int {
 	return &value
 }
+
+func TestPreprocessMessagesAllowsToolOutputWithoutHistoryWhenNameKnown(t *testing.T) {
+	msgs := []ApiMessage{
+		{Role: "user", Content: "hi"},
+		{Role: "tool", ToolCallID: "call_x", Name: "exec_command", Content: "done"},
+	}
+	out, err := PreprocessMessages(msgs)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(out) != 2 || out[1].Role != "user" {
+		t.Fatalf("unexpected output: %+v", out)
+	}
+	text, _ := out[1].Content.(string)
+	if !strings.Contains(text, "exec_command") || !strings.Contains(text, "done") {
+		t.Fatalf("tool output text=%q", text)
+	}
+}

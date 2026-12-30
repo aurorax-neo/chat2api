@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <title>Chat2API</title>
+    <script>
+      ;(function () {
+        try {
+          var validColors = ['studio', 'github', 'vercel', 'apple', 'notion', 'stripe', 'chatgpt', 'tokyo-night']
+          var rawMode = localStorage.getItem('chat2api_theme_mode')
+          var legacy = localStorage.getItem('chat2api_theme')
+          var mode = rawMode === 'light' || rawMode === 'dark' || rawMode === 'system'
+            ? rawMode
+            : (legacy === 'dark' || legacy === 'light' ? legacy : 'system')
+          var rawColor = localStorage.getItem('chat2api_color_theme')
+          var color = validColors.indexOf(rawColor) !== -1 ? rawColor : 'studio'
+          var isDark = mode === 'dark' || (mode === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+          var root = document.documentElement
+          root.classList.add('theme-' + color)
+          if (isDark) root.classList.add('dark')
+        } catch (e) {}
+      })()
+    </script>
+  </head>
+  <body class="bg-background text-foreground antialiased">
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

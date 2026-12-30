@@ -1,0 +1,11 @@
+.git
+.gitignore
+.DS_Store
+.superpowers
+dist
+docs
+web/frontend/node_modules
+app/webui/dist
+conf/*
+!conf/app.demo.yaml
+logs/

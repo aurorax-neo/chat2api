@@ -5,7 +5,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
   actions: write
 
 env:
@@ -22,48 +21,109 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
-          check-latest: true
-
-      - name: Build Binary
-        run: |
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o ${{ env.APP_NAME }} -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp ${{ env.APP_NAME }} artifact/${{ env.APP_NAME }} && cd artifact && tar -czvf ../${{ env.APP_NAME }}-linux-amd64.tar.gz * && cd ..
-          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -o ${{ env.APP_NAME }} -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp ${{ env.APP_NAME }} artifact/${{ env.APP_NAME }} && cd artifact && tar -czvf ../${{ env.APP_NAME }}-darwin-amd64.tar.gz * && cd ..
-          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -o ${{ env.APP_NAME }} -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp ${{ env.APP_NAME }} artifact/${{ env.APP_NAME }} && cd artifact && tar -czvf ../${{ env.APP_NAME }}-freebsd-amd64.tar.gz * && cd ..
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o ${{ env.APP_NAME }} -a -ldflags '-s -w -extldflags "-static"' ./cmd && rm -rf artifact && mkdir -p artifact && cp ${{ env.APP_NAME }} artifact/${{ env.APP_NAME }}.exe && cd artifact && tar -czvf ../${{ env.APP_NAME }}-windows-amd64.tar.gz * && cd ..
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@main
-        with:
-          name: ${{ env.APP_NAME }}-pre-built.zip
-          path: |
-            ${{ env.APP_NAME }}-windows-amd64.tar.gz
-            ${{ env.APP_NAME }}-linux-amd64.tar.gz
-            ${{ env.APP_NAME }}-darwin-amd64.tar.gz
-            ${{ env.APP_NAME }}-freebsd-amd64.tar.gz
-
       - name: Get Release Name
         shell: bash
         id: grn
         env:
           RELEASE_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          set -euo pipefail
           release_tag="$(printf '%s' "$RELEASE_MESSAGE" | head -n 1 | awk '{print $1}')"
+          if [[ ! "$release_tag" =~ ^release-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $release_tag" >&2
+            exit 1
+          fi
           echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: web/frontend/package-lock.json
+
+      - name: Verify & Build Frontend SPA
+        run: |
+          set -euo pipefail
+          cd web/frontend
+          npm ci
+          npm run typecheck
+          node --test scripts/ui-conventions.test.mjs
+          node --experimental-strip-types --test scripts/themeAndFormat.test.mjs
+          npm run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Verify Go Packages & Race Tests
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build Binaries & Official Plugins
+        env:
+          RELEASE_TAG: ${{ steps.grn.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          build_host() {
+            local goos="$1"
+            local goarch="$2"
+            local bin_name="$APP_NAME"
+            if [[ "$goos" == "windows" ]]; then
+              bin_name="${APP_NAME}.exe"
+            fi
+            rm -rf artifact && mkdir -p artifact
+            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
+              go build -trimpath -ldflags '-s -w' -o "artifact/${bin_name}" ./cmd
+            printf '%s\n' "$RELEASE_TAG" > artifact/version.txt
+            (cd artifact && tar -czvf "../release-assets/${APP_NAME}-${goos}-${goarch}.tar.gz" .)
+          }
+
+          build_host linux amd64
+          build_host linux arm64
+          build_host darwin amd64
+          build_host darwin arm64
+          build_host freebsd amd64
+          build_host windows amd64
+
+          for pair in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64" "windows amd64"; do
+            set -- $pair
+            GOOS="$1" GOARCH="$2" OUT_DIR="$(pwd)/release-assets" \
+              bash scripts/build-plugin.sh openai-compat
+          done
+
+          rm -f release-assets/checksums.txt
+          (
+            cd release-assets
+            sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          )
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-pre-built
+          path: release-assets/*
+
       - name: Generate Changelog
+        shell: bash
         id: changelog
         env:
+          RELEASE_TAG: ${{ steps.grn.outputs.tag }}
+          GIT_SHA: ${{ github.sha }}
           RELEASE_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          set -euo pipefail
           {
-            echo "${{ steps.grn.outputs.tag }}"
-            echo
-            echo "Commit: ${{ github.sha }}"
-            echo
+            printf '%s\n' "$RELEASE_TAG"
+            printf '\n'
+            printf 'Commit: %s\n' "$GIT_SHA"
+            printf '\n'
             printf '%s\n' "$RELEASE_MESSAGE"
           } > CHANGELOG.md
 
@@ -73,25 +133,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          # tag_name: 使用 commit message 第一段，例如 release-v1.0.0
+          # tag_name: 使用 commit message 第一段，例如 release-v2.0.0
           tag_name: ${{ steps.grn.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          # release_name: 使用 release tag
           name: ${{ steps.grn.outputs.tag }}
-          # body: 使用 changelog
           body_path: CHANGELOG.md
-          # 草稿
           draft: false
-          # 预发布
           prerelease: false
-          # 自动生成 release notes
           generate_release_notes: true
-          # 上传文件
           files: |
-            ${{ env.APP_NAME }}-linux-amd64.tar.gz
-            ${{ env.APP_NAME }}-windows-amd64.tar.gz
-            ${{ env.APP_NAME }}-darwin-amd64.tar.gz
-            ${{ env.APP_NAME }}-freebsd-amd64.tar.gz
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
 
       - name: Delete Workflow Runs
         uses: Mattraks/delete-workflow-runs@v2

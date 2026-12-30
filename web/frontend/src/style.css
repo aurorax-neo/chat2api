@@ -1,0 +1,232 @@
+@import './styles/themes.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overscroll-behavior-y: none;
+    overscroll-behavior-x: auto;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+  }
+  body {
+    overscroll-behavior-y: none;
+    overscroll-behavior-x: auto;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+  }
+  a[href] {
+    -webkit-user-drag: none;
+  }
+  p {
+    text-wrap: pretty;
+  }
+  th {
+    text-align: inherit;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  th,
+  td {
+    text-align: start;
+  }
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    border-radius: 9999px;
+    background: color-mix(in oklab, var(--color-muted-foreground) 32%, transparent);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklab, var(--color-muted-foreground) 52%, transparent);
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex h-10 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-control px-3.5 text-[13.5px] font-medium transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50;
+    touch-action: manipulation;
+  }
+  .btn-primary {
+    @apply btn bg-primary text-primary-foreground hover:opacity-95 active:scale-[0.985];
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 0.16),
+      0 1px 2px oklch(0 0 0 / 0.12);
+  }
+  .btn-secondary {
+    @apply btn border border-border bg-card text-foreground hover:bg-muted/70 active:scale-[0.985];
+    box-shadow: 0 1px 2px color-mix(in oklab, var(--color-foreground) 4%, transparent);
+  }
+  .btn-ghost {
+    @apply btn text-muted-foreground hover:bg-muted/80 hover:text-foreground;
+  }
+  .btn-danger {
+    @apply btn bg-destructive text-destructive-foreground hover:opacity-95 focus-visible:ring-destructive/40 active:scale-[0.985];
+  }
+  .btn-danger-soft {
+    @apply btn border border-destructive/25 bg-destructive/10 text-destructive hover:bg-destructive/15;
+  }
+  .btn-sm {
+    @apply h-8 rounded-control px-2.5 text-xs font-medium;
+  }
+  .btn-xs {
+    @apply h-7 rounded-md px-2 text-xs font-medium;
+  }
+
+  .input {
+    @apply w-full rounded-control border border-input bg-card px-3 text-sm text-foreground placeholder:text-muted-foreground/80 transition-colors focus:border-ring focus:outline-none focus:ring-2 focus:ring-ring/20 disabled:cursor-not-allowed disabled:bg-muted/60 disabled:text-muted-foreground;
+  }
+  input.input {
+    @apply h-10 py-0;
+  }
+  textarea.input {
+    @apply py-2.5 leading-relaxed;
+  }
+  @media (max-width: 639px) {
+    input.input,
+    textarea.input {
+      font-size: 16px;
+    }
+    input.input {
+      height: 2.75rem;
+    }
+  }
+
+  .input-label {
+    @apply mb-1.5 block truncate text-xs font-medium leading-4 text-muted-foreground;
+  }
+
+  /* Equal-height toolbar contract: 40px desktop, 44px mobile (<= 1px delta) */
+  .toolbar,
+  .filter-bar {
+    @apply flex flex-wrap items-center gap-2;
+  }
+  .toolbar input.input,
+  .toolbar .btn,
+  .toolbar .btn-primary,
+  .toolbar .btn-secondary,
+  .toolbar .btn-ghost,
+  .toolbar .btn-danger-soft,
+  .toolbar .ui-select-trigger,
+  .toolbar .segmented-pill-group,
+  .filter-bar input.input,
+  .filter-bar .btn,
+  .filter-bar .btn-primary,
+  .filter-bar .btn-secondary,
+  .filter-bar .btn-ghost,
+  .filter-bar .btn-danger-soft,
+  .filter-bar .ui-select-trigger,
+  .filter-bar .segmented-pill-group {
+    height: 2.5rem;
+  }
+  @media (max-width: 639px) {
+    .toolbar input.input,
+    .toolbar .btn,
+    .toolbar .btn-primary,
+    .toolbar .btn-secondary,
+    .toolbar .btn-ghost,
+    .toolbar .btn-danger-soft,
+    .toolbar .ui-select-trigger,
+    .toolbar .segmented-pill-group,
+    .filter-bar input.input,
+    .filter-bar .btn,
+    .filter-bar .btn-primary,
+    .filter-bar .btn-secondary,
+    .filter-bar .btn-ghost,
+    .filter-bar .btn-danger-soft,
+    .filter-bar .ui-select-trigger,
+    .filter-bar .segmented-pill-group {
+      height: 2.75rem;
+    }
+  }
+
+  .card {
+    @apply rounded-card border border-border bg-card text-card-foreground shadow-card;
+  }
+  .card-muted {
+    @apply rounded-card border border-border/80 bg-muted/45 text-card-foreground;
+  }
+
+  .sidebar-surface {
+    background-color: var(--color-sidebar);
+    box-shadow: inset -1px 0 0 color-mix(in oklab, var(--color-border) 85%, transparent);
+  }
+  .sidebar-link {
+    @apply relative flex select-none items-center gap-2.5 rounded-control px-2.5 py-2 text-[13.5px] font-medium text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground;
+  }
+  .sidebar-link:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--color-ring);
+  }
+  .sidebar-link-active {
+    @apply bg-accent text-foreground;
+  }
+  .sidebar-link-active::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 6px;
+    bottom: 6px;
+    width: 3px;
+    border-radius: 9999px;
+    background-color: var(--color-primary);
+  }
+
+  .table-head {
+    @apply border-b border-border bg-muted/60 text-left text-xs font-medium tracking-wide text-muted-foreground;
+  }
+  .table-row {
+    @apply border-b border-border/60 transition-colors hover:bg-muted/40;
+  }
+
+  .page-tab-bar {
+    @apply flex items-center gap-1 overflow-x-auto border-b border-border bg-background/95;
+  }
+  .page-tab {
+    @apply relative select-none whitespace-nowrap px-3.5 py-2.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground;
+  }
+  .page-tab-active {
+    @apply text-foreground;
+  }
+  .page-tab-active::after {
+    content: '';
+    @apply absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-primary;
+  }
+
+  /* Composite selector ensures global input width:100% never stretches pagination jump input */
+  .pagination-bar input.pagination-jump {
+    width: 3.25rem;
+    min-width: 3.25rem;
+    height: 2rem;
+    padding: 0 0.5rem;
+    text-align: center;
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .focus-inset:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--color-ring);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

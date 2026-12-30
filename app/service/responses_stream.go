@@ -2,235 +2,61 @@ package service
 
 import (
 	"chat2api/app/types/completions"
-	"chat2api/app/types/responses"
-	"net/http"
-	"time"
-
-	"github.com/gin-gonic/gin"
+	"strings"
 )
 
-func streamResponsesTextEvents(c *gin.Context, model string, resp *http.Response) (*chatResult, error) {
-	c.Header("Content-Type", "text/event-stream")
-	responseID := responses.ResponseID()
-	itemID := responses.MessageID()
-	created := time.Now().Unix()
-	if _, err := c.Writer.WriteString(responses.SSE(responses.CreatedEvent(responseID, model, created))); err != nil {
-		return nil, err
+// looksLikeToolRefusal 判断模型是否在“拒绝/声称无法调用工具”，用于触发一次同会话重试。
+func looksLikeToolRefusal(text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
 	}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.InProgressEvent(responseID, model, created))); err != nil {
-		return nil, err
+	lower := strings.ToLower(text)
+	zhFailure := strings.Contains(text, "无法") || strings.Contains(text, "未能") || strings.Contains(text, "不能") ||
+		strings.Contains(text, "失败") || strings.Contains(text, "未成功") || strings.Contains(text, "不可用") ||
+		strings.Contains(text, "尚未") || strings.Contains(text, "没能") || strings.Contains(text, "没有成功") ||
+		strings.Contains(text, "无法调用") || strings.Contains(text, "无法执行") || strings.Contains(text, "不能执行")
+	zhTool := strings.Contains(text, "工具") || strings.Contains(text, "接口") || strings.Contains(text, "命令") ||
+		strings.Contains(text, "执行") || strings.Contains(text, "调用") || strings.Contains(text, "会话") ||
+		strings.Contains(text, "创建") || strings.Contains(text, "文件")
+	if zhFailure && zhTool {
+		return true
 	}
-	item := responses.TextOutputItemStarted(itemID)
-	if _, err := c.Writer.WriteString(responses.SSE(responses.OutputItemAddedEvent(responseID, 0, &item))); err != nil {
-		return nil, err
-	}
-	part := responses.ContentPart{Type: "output_text", Text: "", Annotations: []interface{}{}}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.ContentPartAddedEvent(responseID, itemID, 0, 0, part))); err != nil {
-		return nil, err
-	}
-	c.Writer.Flush()
-	result, err := handleChatStream(resp, func(event chatStreamEvent) error {
-		if event.Delta == "" {
-			return nil
-		}
-		if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.output_text.delta", ResponseID: responseID, ItemID: itemID, OutputIndex: 0, ContentIndex: 0, Delta: event.Delta})); err != nil {
-			return err
-		}
-		c.Writer.Flush()
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.output_text.done", ResponseID: responseID, ItemID: itemID, OutputIndex: 0, ContentIndex: 0, Text: result.Content})); err != nil {
-		return nil, err
-	}
-	donePart := responses.ContentPart{Type: "output_text", Text: result.Content, Annotations: []interface{}{}}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.ContentPartDoneEvent(responseID, itemID, 0, 0, donePart))); err != nil {
-		return nil, err
-	}
-	completedItem := responses.TextOutputItem(itemID, result.Content, "completed")
-	if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.output_item.done", ResponseID: responseID, OutputIndex: 0, Item: &completedItem})); err != nil {
-		return nil, err
-	}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.CompletedEvent(responseID, model, created, []responses.OutputItem{completedItem}))); err != nil {
-		return nil, err
-	}
-	_, _ = c.Writer.WriteString("data: [DONE]\n\n")
-	c.Writer.Flush()
-	return result, nil
+	enFailure := strings.Contains(lower, "cannot") || strings.Contains(lower, "can't") || strings.Contains(lower, "unable") ||
+		strings.Contains(lower, "failed") || strings.Contains(lower, "not available") || strings.Contains(lower, "unavailable") ||
+		strings.Contains(lower, "won't") || strings.Contains(lower, "will not")
+	enTool := strings.Contains(lower, "tool") || strings.Contains(lower, "command") || strings.Contains(lower, "exec") ||
+		strings.Contains(lower, "function") || strings.Contains(lower, "interface") || strings.Contains(lower, "session")
+	return enFailure && enTool
 }
 
-func streamResponsesFunctionCallingEvents(c *gin.Context, apiReq *completions.ApiReq, resp *http.Response) (*chatResult, error) {
-	c.Header("Content-Type", "text/event-stream")
-	responseID := responses.ResponseID()
-	itemID := responses.MessageID()
-	created := time.Now().Unix()
-	if _, err := c.Writer.WriteString(responses.SSE(responses.CreatedEvent(responseID, apiReq.Model, created))); err != nil {
-		return nil, err
+// looksLikePlaceholderReply 判断工具轮次里模型是否只回了一个占位/示例词（如 hello、ok、pong），
+// 这通常是模型照抄示例参数后的退化输出，应当重试而不是把它当成最终回答返回给客户端。
+func looksLikePlaceholderReply(text string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(text), ".,!！。?？")))
+	switch trimmed {
+	case "hello", "hi", "ok", "okay", "pong", "收到", "好的", "你好":
+		return true
 	}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.InProgressEvent(responseID, apiReq.Model, created))); err != nil {
-		return nil, err
-	}
-	c.Writer.Flush()
-
-	detector := completions.NewStreamToolDetector(completions.ToolifyTriggerSignal)
-	textItemStarted := false
-	toolStreamFinished := false
-
-	result, err := handleChatStream(resp, func(event chatStreamEvent) error {
-		if detector.State() == "tool_parsing" {
-			detector.AppendParsing(event.Delta)
-			if !detector.HasCompleteToolBlock() {
-				return nil
-			}
-			calls := detector.Finalize()
-			if len(calls) == 0 || completions.ValidateParsedToolCalls(calls, apiReq.Tools) != nil {
-				toolStreamFinished = true
-				return errToolCallsStreamFinished
-			}
-			event.Result.ToolCalls = completions.ToolCallsFromParsed(calls, false)
-			event.Result.ToolContent = completions.ToolCallPrefixText(event.Text)
-			event.Result.FinishReason = "tool_calls"
-			prefixItems := []responses.OutputItem(nil)
-			startIndex := 0
-			if textItemStarted {
-				textItem, err := finishResponsesTextItem(c, responseID, itemID, 0, event.Result.ToolContent)
-				if err != nil {
-					return err
-				}
-				prefixItems = append(prefixItems, textItem)
-				startIndex = 1
-			}
-			if err := writeResponsesToolCallEvents(c, responseID, apiReq.Model, created, event.Result.ToolCalls, prefixItems, startIndex); err != nil {
-				return err
-			}
-			toolStreamFinished = true
-			return errToolCallsStreamFinished
-		}
-
-		detected, content := detector.ProcessChunk(event.Delta)
-		if content != "" {
-			if !textItemStarted {
-				item := responses.TextOutputItemStarted(itemID)
-				if _, err := c.Writer.WriteString(responses.SSE(responses.OutputItemAddedEvent(responseID, 0, &item))); err != nil {
-					return err
-				}
-				textItemStarted = true
-			}
-			if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.output_text.delta", ResponseID: responseID, ItemID: itemID, OutputIndex: 0, ContentIndex: 0, Delta: content})); err != nil {
-				return err
-			}
-			c.Writer.Flush()
-		}
-		if detected {
-			return nil
-		}
-		return nil
-	})
-	if err != nil && err != errToolCallsStreamFinished {
-		return nil, err
-	}
-	if result == nil {
-		result = &chatResult{}
-	}
-	if toolStreamFinished {
-		_, _ = c.Writer.WriteString("data: [DONE]\n\n")
-		c.Writer.Flush()
-		return result, nil
-	}
-	if detector.State() == "tool_parsing" {
-		if calls := detector.Finalize(); len(calls) > 0 && completions.ValidateParsedToolCalls(calls, apiReq.Tools) == nil {
-			result.ToolCalls = completions.ToolCallsFromParsed(calls, false)
-			result.ToolContent = completions.ToolCallPrefixText(result.Content)
-			result.FinishReason = "tool_calls"
-			prefixItems := []responses.OutputItem(nil)
-			startIndex := 0
-			if textItemStarted {
-				textItem, err := finishResponsesTextItem(c, responseID, itemID, 0, result.ToolContent)
-				if err != nil {
-					return nil, err
-				}
-				prefixItems = append(prefixItems, textItem)
-				startIndex = 1
-			}
-			if err := writeResponsesToolCallEvents(c, responseID, apiReq.Model, created, result.ToolCalls, prefixItems, startIndex); err != nil {
-				return nil, err
-			}
-			_, _ = c.Writer.WriteString("data: [DONE]\n\n")
-			c.Writer.Flush()
-			return result, nil
-		}
-	} else if text := detector.FlushText(); text != "" {
-		if !textItemStarted {
-			item := responses.TextOutputItemStarted(itemID)
-			if _, err := c.Writer.WriteString(responses.SSE(responses.OutputItemAddedEvent(responseID, 0, &item))); err != nil {
-				return nil, err
-			}
-			textItemStarted = true
-		}
-		if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.output_text.delta", ResponseID: responseID, ItemID: itemID, OutputIndex: 0, ContentIndex: 0, Delta: text})); err != nil {
-			return nil, err
-		}
-	}
-	if textItemStarted {
-		completedItem, err := finishResponsesTextItem(c, responseID, itemID, 0, result.Content)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := c.Writer.WriteString(responses.SSE(responses.CompletedEvent(responseID, apiReq.Model, created, []responses.OutputItem{completedItem}))); err != nil {
-			return nil, err
-		}
-	} else {
-		if _, err := c.Writer.WriteString(responses.SSE(responses.CompletedEvent(responseID, apiReq.Model, created, []responses.OutputItem{}))); err != nil {
-			return nil, err
-		}
-	}
-	_, _ = c.Writer.WriteString("data: [DONE]\n\n")
-	c.Writer.Flush()
-	return result, nil
+	return false
 }
 
-func finishResponsesTextItem(c *gin.Context, responseID string, itemID string, outputIndex int, text string) (responses.OutputItem, error) {
-	donePart := responses.ContentPart{Type: "output_text", Text: text, Annotations: []interface{}{}}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.output_text.done", ResponseID: responseID, ItemID: itemID, OutputIndex: outputIndex, ContentIndex: 0, Text: text})); err != nil {
-		return responses.OutputItem{}, err
+// buildToolRetryChatRequest 在上一轮同一会话内追加一条强修正 user 消息，要求模型立刻按 XML 协议发起工具调用。
+// 同一会话内只需修正指令本身：完整工具模板已在该会话首轮注入，避免重试把上下文撑爆。
+func buildToolRetryChatRequest(apiReq *completions.ApiReq, prev *chatResult) *completions.ApiReq {
+	retry := *apiReq
+	retry.Messages = nil
+	nudge := completions.BuildToolCallRetryNudge(apiReq.Tools)
+	if prev != nil && strings.TrimSpace(prev.ConversationId) != "" {
+		retry.ConversationId = prev.ConversationId
+		retry.ParentMessageId = strings.TrimSpace(prev.MessageId)
+		retry.Messages = []completions.ApiMessage{{Role: "user", Content: nudge}}
+		return &retry
 	}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.ContentPartDoneEvent(responseID, itemID, outputIndex, 0, donePart))); err != nil {
-		return responses.OutputItem{}, err
+	base := make([]completions.ApiMessage, 0, 2)
+	if prompt := completions.BuildFunctionPromptContinuation(apiReq.Tools); prompt != "" {
+		base = append(base, completions.ApiMessage{Role: "system", Content: prompt})
 	}
-	completedItem := responses.TextOutputItem(itemID, text, "completed")
-	if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.output_item.done", ResponseID: responseID, OutputIndex: outputIndex, Item: &completedItem})); err != nil {
-		return responses.OutputItem{}, err
-	}
-	return completedItem, nil
-}
-
-func writeResponsesToolCallEvents(c *gin.Context, responseID string, model string, created int64, toolCalls []completions.ToolCall, prefixItems []responses.OutputItem, startIndex int) error {
-	output := make([]responses.OutputItem, 0, len(prefixItems)+len(toolCalls))
-	output = append(output, prefixItems...)
-	for i, toolCall := range toolCalls {
-		outputIndex := startIndex + i
-		itemID := responses.MessageID()
-		item := responses.FunctionCallOutputItem(itemID, toolCall.ID, toolCall.Function.Name, "", "in_progress")
-		if _, err := c.Writer.WriteString(responses.SSE(responses.OutputItemAddedEvent(responseID, outputIndex, &item))); err != nil {
-			return err
-		}
-		if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.function_call_arguments.delta", ResponseID: responseID, ItemID: itemID, OutputIndex: outputIndex, Delta: toolCall.Function.Arguments})); err != nil {
-			return err
-		}
-		if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.function_call_arguments.done", ResponseID: responseID, ItemID: itemID, OutputIndex: outputIndex, Arguments: toolCall.Function.Arguments})); err != nil {
-			return err
-		}
-		completed := responses.FunctionCallOutputItem(itemID, toolCall.ID, toolCall.Function.Name, toolCall.Function.Arguments, "completed")
-		if _, err := c.Writer.WriteString(responses.SSE(responses.Event{EventID: responses.EventID(), Type: "response.output_item.done", ResponseID: responseID, OutputIndex: outputIndex, Item: &completed})); err != nil {
-			return err
-		}
-		output = append(output, completed)
-	}
-	if _, err := c.Writer.WriteString(responses.SSE(responses.CompletedEvent(responseID, model, created, output))); err != nil {
-		return err
-	}
-	c.Writer.Flush()
-	return nil
+	base = append(base, completions.ApiMessage{Role: "user", Content: nudge})
+	retry.Messages = append(append([]completions.ApiMessage(nil), apiReq.Messages...), base...)
+	return &retry
 }

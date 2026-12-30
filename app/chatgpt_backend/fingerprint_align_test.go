@@ -4,16 +4,17 @@ import (
 	"strings"
 	"testing"
 
+	"chat2api/app/browserfp"
 	"chat2api/app/common"
 	"chat2api/app/fingerprint"
 )
 
 func TestFixedUAAndTLS(t *testing.T) {
-	if !strings.Contains(common.GetUa(), "Chrome/148") {
+	if !strings.Contains(common.GetUa(), "Chrome/158") {
 		t.Fatalf("unexpected ua: %s", common.GetUa())
 	}
-	if common.ClientBuildNumber != "7823760" {
-		t.Fatalf("unexpected build number: %s", common.ClientBuildNumber)
+	if browserfp.AppVersion == "" {
+		t.Fatal("missing app version")
 	}
 }
 

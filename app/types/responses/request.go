@@ -14,20 +14,26 @@ type ReasoningConfig struct {
 }
 
 type ApiReq struct {
-	Model           string            `json:"model"`
-	Input           interface{}       `json:"input"`
-	Instructions    string            `json:"instructions"`
-	Stream          bool              `json:"stream"`
-	Tools           []Tool            `json:"tools"`
-	ToolChoice      interface{}       `json:"tool_choice"`
-	Temperature     *float64          `json:"temperature,omitempty"`
-	TopP            *float64          `json:"top_p,omitempty"`
-	MaxOutputTokens *int              `json:"max_output_tokens,omitempty"`
-	Text            *ResponseText     `json:"text,omitempty"`
-	Reasoning       *ReasoningConfig  `json:"reasoning,omitempty"`
-	User            string            `json:"user,omitempty"`
-	Metadata        map[string]string `json:"metadata,omitempty"`
-	Store           *bool             `json:"store,omitempty"`
+	Model              string                 `json:"model"`
+	Input              interface{}            `json:"input"`
+	Instructions       string                 `json:"instructions,omitempty"`
+	Stream             bool                   `json:"stream"`
+	Tools              []Tool                 `json:"tools,omitempty"`
+	ToolChoice         interface{}            `json:"tool_choice,omitempty"`
+	Temperature        *float64               `json:"temperature,omitempty"`
+	TopP               *float64               `json:"top_p,omitempty"`
+	Stop               interface{}            `json:"stop,omitempty"`
+	MaxOutputTokens    *int                   `json:"max_output_tokens,omitempty"`
+	Text               *ResponseText          `json:"text,omitempty"`
+	Reasoning          *ReasoningConfig       `json:"reasoning,omitempty"`
+	User               string                 `json:"user,omitempty"`
+	Metadata           map[string]interface{} `json:"metadata,omitempty"`
+	Store              *bool                  `json:"store,omitempty"`
+	ConversationID     string                 `json:"conversation_id,omitempty"`
+	ParentMessageID    string                 `json:"parent_message_id,omitempty"`
+	PreviousResponseID string                 `json:"previous_response_id,omitempty"`
+	PromptCacheKey     string                 `json:"prompt_cache_key,omitempty"`
+	ClientMetadata     map[string]interface{} `json:"client_metadata,omitempty"`
 }
 
 type Tool struct {

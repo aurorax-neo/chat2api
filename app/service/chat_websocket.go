@@ -1,11 +1,15 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +17,7 @@ import (
 
 	"github.com/aurorax-neo/tls_client_httpi"
 	"github.com/gorilla/websocket"
+	"golang.org/x/net/proxy"
 )
 
 type chatWebsocketURLResponse struct {
@@ -92,12 +97,49 @@ func openChatWebsocketHandoff(backend *chatgpt_backend.Client, topicID string) (
 	return chatWebsocketStreamReader(conn, topicID)
 }
 
+func buildChatWebsocketDialer(proxyRaw string) (*websocket.Dialer, error) {
+	dialer := &websocket.Dialer{
+		HandshakeTimeout: 15 * time.Second,
+	}
+	proxyRaw = strings.TrimSpace(proxyRaw)
+	if proxyRaw == "" {
+		return dialer, nil
+	}
+	pu, err := url.Parse(proxyRaw)
+	if err != nil || pu.Host == "" {
+		return nil, fmt.Errorf("invalid websocket proxy URL")
+	}
+	switch strings.ToLower(pu.Scheme) {
+	case "http", "https":
+		dialer.Proxy = http.ProxyURL(pu)
+		return dialer, nil
+	case "socks5", "socks5h":
+		socksDialer, err := proxy.FromURL(pu, &net.Dialer{Timeout: 15 * time.Second})
+		if err != nil {
+			return nil, fmt.Errorf("invalid websocket socks5 proxy: %w", err)
+		}
+		if cd, ok := socksDialer.(proxy.ContextDialer); ok {
+			dialer.NetDialContext = cd.DialContext
+		} else {
+			dialer.NetDialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+				return socksDialer.Dial(network, addr)
+			}
+		}
+		return dialer, nil
+	default:
+		return nil, fmt.Errorf("unsupported websocket proxy scheme %q", pu.Scheme)
+	}
+}
+
 func dialChatWebsocket(backend *chatgpt_backend.Client) (*websocket.Conn, error) {
 	wsURL, err := getChatWebsocketURL(backend)
 	if err != nil {
 		return nil, err
 	}
-	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
+	dialer, err := buildChatWebsocketDialer(backend.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
 	header := http.Header{}
 	header.Set("User-Agent", backend.UserAgent)
 	header.Set("Origin", backend.BaseURL)
@@ -128,6 +170,7 @@ func getChatWebsocketURL(backend *chatgpt_backend.Client) (string, error) {
 	}
 	apiURL := backend.BaseURL + path
 	headers, cookies := backend.Headers(apiURL)
+	delete(headers, "origin")
 	headers.Set("accept", "*/*")
 	headers.Set("x-openai-target-path", path)
 	headers.Set("x-openai-target-route", path)
@@ -151,6 +194,22 @@ func getChatWebsocketURL(backend *chatgpt_backend.Client) (string, error) {
 		return "", fmt.Errorf("celsius ws user missing websocket_url")
 	}
 	return result.WebsocketURL, nil
+}
+
+type wsPipeReadCloser struct {
+	*io.PipeReader
+	conn      *websocket.Conn
+	closeOnce sync.Once
+}
+
+func (w *wsPipeReadCloser) Close() error {
+	err := w.PipeReader.Close()
+	w.closeOnce.Do(func() {
+		if w.conn != nil {
+			_ = w.conn.Close()
+		}
+	})
+	return err
 }
 
 func chatWebsocketStreamReader(conn *websocket.Conn, topicID string) (io.ReadCloser, error) {
@@ -228,7 +287,7 @@ func chatWebsocketStreamReader(conn *websocket.Conn, topicID string) (io.ReadClo
 			}
 		}
 	}()
-	return reader, nil
+	return &wsPipeReadCloser{PipeReader: reader, conn: conn}, nil
 }
 
 func parseChatWebsocketFrames(raw []byte) []map[string]interface{} {
@@ -315,6 +374,8 @@ func chatWebsocketWriteEncodedItem(writer *io.PipeWriter, encoded string) bool {
 	if !strings.HasSuffix(encoded, "\n") {
 		encoded += "\n"
 	}
-	_, _ = writer.Write([]byte(encoded))
+	if _, err := writer.Write([]byte(encoded)); err != nil {
+		return true
+	}
 	return strings.Contains(encoded, "data: [DONE]") || strings.Contains(encoded, "data:[DONE]")
 }

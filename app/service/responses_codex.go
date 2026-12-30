@@ -6,13 +6,10 @@ import (
 	"chat2api/app/chatgpt_backend"
 	"chat2api/app/common"
 	"chat2api/app/types/responses"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -53,16 +50,31 @@ func runCodexImageResponses(c *gin.Context, apiReq *responses.ApiReq) error {
 		Stream:            true,
 		ParallelToolCalls: false,
 	}
-	resp, accessToken, err := sendCodexResponsesRequest(c, payload)
+	resp, accessToken, backend, err := sendCodexResponsesRequestWithBackend(c, payload)
 	if err != nil {
+		if backend != nil {
+			backend.Release()
+		}
 		return runConversationImageResponses(c, apiReq, prompt, images, tool)
+	}
+	if backend != nil {
+		setGatewayAccountID(c, backend.StoreAccountID)
+		defer backend.Release()
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			_ = resp.Body.Close()
+			if backend != nil {
+				backend.Release()
+			}
 			return runConversationImageResponses(c, apiReq, prompt, images, tool)
 		}
-		if handleResponseError(c, resp, accessToken) {
+		var storeAccID int64
+		if backend != nil {
+			storeAccID = backend.StoreAccountID
+		}
+		if handleResponseErrorWithAccount(c, resp, accessToken, storeAccID, apiReq.Model, apiReq.Stream) {
 			return nil
 		}
 	}
@@ -71,6 +83,10 @@ func runCodexImageResponses(c *gin.Context, apiReq *responses.ApiReq) error {
 	}
 	completed, err := collectCodexResponse(resp.Body)
 	if err != nil {
+		_ = resp.Body.Close()
+		if backend != nil {
+			backend.Release()
+		}
 		return runConversationImageResponses(c, apiReq, prompt, images, tool)
 	}
 	c.JSON(http.StatusOK, completed)
@@ -135,34 +151,50 @@ func responsesOutputFromCompleted(completed map[string]interface{}, prompt strin
 	return output
 }
 
-func sendCodexResponsesRequest(c *gin.Context, payload codexResponsesPayload) (*http.Response, string, error) {
+func sendCodexResponsesRequestWithBackend(c *gin.Context, payload codexResponsesPayload) (*http.Response, string, *chatgpt_backend.Client, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	backend, err := chatgpt_backend.New(c.Request.Header.Get("Authorization"), chatgpt_backend.Retry())
+	backend, err := chatgpt_backend.NewWithContext(c.Request.Context(), c.Request.Header.Get("Authorization"), chatgpt_backend.Retry())
 	if err != nil {
-		return nil, "", err
+		if backend != nil {
+			backend.Release()
+		}
+		return nil, "", nil, err
 	}
 	url := backend.BaseURL + "/backend-api/codex/responses"
 	headers, cookies := backend.Headers(url)
 	headers.Set("content-type", "application/json")
 	if backend.AccAuth == "" {
-		return nil, backend.AccAuth, fmt.Errorf("codex responses endpoint requires access token auth")
+		backend.Release()
+		return nil, "", nil, fmt.Errorf("codex responses endpoint requires access token auth")
 	}
 	resp, err := backend.HTTP.Request(tls_client_httpi.POST, url, headers, cookies, bytes.NewBuffer(body))
 	if err != nil {
-		return nil, backend.AccAuth, fmt.Errorf("upstream codex responses request failed: %w", err)
+		accAuth := backend.AccAuth
+		backend.Release()
+		return nil, accAuth, nil, fmt.Errorf("upstream codex responses request failed: %w", err)
 	}
-	return resp, backend.AccAuth, nil
+	return resp, backend.AccAuth, backend, nil
 }
 
 func streamCodexResponses(c *gin.Context, resp *http.Response) error {
-	c.Header("Content-Type", "text/event-stream")
 	reader := bufio.NewReader(resp.Body)
+	wroteHeaders := false
+	ensureSSEHeaders := func() {
+		if !wroteHeaders {
+			c.Header("Content-Type", "text/event-stream")
+			c.Header("Cache-Control", "no-cache")
+			c.Header("Connection", "keep-alive")
+			c.Header("X-Accel-Buffering", "no")
+			wroteHeaders = true
+		}
+	}
+	var streamFailedErr error
 	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
+		line, err := readBoundedSSELine(reader, maxGatewaySSELineBytes)
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				break
 			}
@@ -170,48 +202,78 @@ func streamCodexResponses(c *gin.Context, resp *http.Response) error {
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "data: [DONE]" {
-			if _, err := c.Writer.WriteString("data: [DONE]\n\n"); err != nil {
-				return err
+			if wroteHeaders {
+				if _, werr := c.Writer.WriteString("data: [DONE]\n\n"); werr != nil {
+					return werr
+				}
 			}
 			break
 		}
 		if !strings.HasPrefix(trimmed, "data:") {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 		if payload == "" || payload == "[DONE]" {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
-		if !isPublicCodexResponseEvent(payload) {
+		evType, ok := publicCodexResponseEventType(payload)
+		if !ok {
+			if err == io.EOF {
+				break
+			}
 			continue
 		}
-		if _, err := c.Writer.WriteString("data: " + payload + "\n\n"); err != nil {
-			return err
+		ensureSSEHeaders()
+		if _, werr := c.Writer.WriteString("event: " + evType + "\ndata: " + payload + "\n\n"); werr != nil {
+			return werr
 		}
 		c.Writer.Flush()
+		if evType == "response.failed" {
+			streamFailedErr = fmt.Errorf("upstream codex stream emitted response.failed")
+		}
+		if err == io.EOF {
+			break
+		}
 	}
-	c.Writer.Flush()
+	if wroteHeaders {
+		c.Writer.Flush()
+	}
+	if streamFailedErr != nil {
+		c.Abort()
+		return streamFailedErr
+	}
 	return nil
 }
 
-func isPublicCodexResponseEvent(payload string) bool {
+func publicCodexResponseEventType(payload string) (string, bool) {
 	var event map[string]interface{}
 	if err := json.Unmarshal([]byte(payload), &event); err != nil {
-		return false
+		return "", false
 	}
 	eventType := responseStringValue(event["type"], "")
-	if eventType == "rate_limits.updated" {
-		return true
+	if eventType == "rate_limits.updated" || strings.HasPrefix(eventType, "response.") {
+		return eventType, true
 	}
-	return strings.HasPrefix(eventType, "response.")
+	return "", false
+}
+
+func isPublicCodexResponseEvent(payload string) bool {
+	_, ok := publicCodexResponseEventType(payload)
+	return ok
 }
 
 func collectCodexResponse(body io.Reader) (map[string]interface{}, error) {
 	reader := bufio.NewReader(body)
 	var completed map[string]interface{}
 	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
+		line, err := readBoundedSSELine(reader, maxGatewaySSELineBytes)
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				break
 			}
@@ -331,13 +393,8 @@ func codexImageInput(prompt string, images []string) []map[string]interface{} {
 
 func normalizeImageDataURL(value string) string {
 	value = strings.TrimSpace(value)
-	if strings.HasPrefix(value, "data:image/") {
+	if strings.HasPrefix(value, "data:image/") || strings.HasPrefix(value, "https://") || strings.HasPrefix(value, "http://") {
 		return value
-	}
-	if value != "" && len(value) < 512 && !strings.ContainsAny(value, "\r\n") {
-		if data, err := os.ReadFile(filepath.Clean(value)); err == nil && len(data) > 0 {
-			return "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
-		}
 	}
 	return "data:image/png;base64," + value
 }

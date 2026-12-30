@@ -1,7 +1,10 @@
 package service
 
 import (
+	"chat2api/app/store"
+	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -50,20 +53,73 @@ type BillingSubscriptionResponse struct {
 	HasActiveSubscription bool    `json:"has_active_subscription"`
 }
 
+func resolveBillingContext(c *gin.Context) (*store.APIKey, *store.User) {
+	if c == nil || c.Request == nil {
+		return nil, nil
+	}
+	st := store.Get()
+	key := store.APIKeyFromContext(c.Request.Context())
+	if key == nil && st != nil {
+		rawAuth := strings.TrimSpace(c.Request.Header.Get("Authorization"))
+		if strings.HasPrefix(strings.ToLower(rawAuth), "bearer ") {
+			rawAuth = strings.TrimSpace(rawAuth[7:])
+		}
+		if rawAuth != "" {
+			if found := st.FindAPIKey(rawAuth); found != nil {
+				if code, _ := st.ValidateAPIKey(found); code == 0 {
+					key = found
+				}
+			}
+		}
+	}
+	if key == nil {
+		return nil, nil
+	}
+	if st == nil {
+		return key, nil
+	}
+	if fresh := st.GetAPIKey(key.ID); fresh != nil {
+		key = fresh
+	}
+	return key, st.GetUser(key.UserID)
+}
+
 func Usage(c *gin.Context) {
+	usedUSD := 0.0
+	if key, _ := resolveBillingContext(c); key != nil {
+		usedUSD = key.QuotaUsed
+	}
 	c.JSON(http.StatusOK, UsageResponse{
 		Object:          "list",
-		TotalUsage:      0,
-		CurrentUsageUSD: 0,
+		TotalUsage:      int(math.Round(usedUSD * 100)),
+		CurrentUsageUSD: usedUSD,
 		DailyCosts:      []interface{}{},
 	})
 }
 
 func TokenUsage(c *gin.Context) {
-	total := 100
+	total := 0
 	used := 0
-	remaining := total - used
+	unlimited := true
 	accessUntil := time.Now().AddDate(100, 0, 0).Unix()
+
+	if key, user := resolveBillingContext(c); key != nil {
+		used = int(math.Round(key.QuotaUsed * 100))
+		if key.Quota > 0 {
+			total = int(math.Round(key.Quota * 100))
+			unlimited = false
+		} else if user != nil && user.Role != store.RoleAdmin {
+			total = int(math.Round((user.Balance + key.QuotaUsed) * 100))
+			unlimited = false
+		}
+		if key.ExpiresAt != nil && !key.ExpiresAt.IsZero() {
+			accessUntil = key.ExpiresAt.Unix()
+		}
+	}
+	remaining := total - used
+	if remaining < 0 {
+		remaining = 0
+	}
 
 	c.JSON(http.StatusOK, TokenUsageResponse{
 		Used:            used,
@@ -78,7 +134,7 @@ func TokenUsage(c *gin.Context) {
 		UsedTokens:      used,
 		TotalTokens:     total,
 		RemainingTokens: remaining,
-		UnlimitedQuota:  false,
+		UnlimitedQuota:  unlimited,
 		ExpiresAt:       accessUntil,
 		AccessUntil:     accessUntil,
 	})
@@ -90,21 +146,44 @@ func BillingSubscription(c *gin.Context) {
 	periodEnd := periodStart.AddDate(0, 1, 0)
 	accessUntil := now.AddDate(100, 0, 0).Unix()
 
+	limitUSD := 0.0
+	plan := "Chat2API"
+	accountName := "Chat2API"
+	hasActive := false
+
+	if key, user := resolveBillingContext(c); key != nil {
+		hasActive = key.Status == store.StatusActive
+		if key.Name != "" {
+			accountName = key.Name
+		}
+		if user != nil && user.Email != "" {
+			accountName = user.Email
+		}
+		if key.Quota > 0 {
+			limitUSD = key.Quota
+		} else if user != nil {
+			limitUSD = user.Balance + key.QuotaUsed
+		}
+		if key.ExpiresAt != nil && !key.ExpiresAt.IsZero() {
+			accessUntil = key.ExpiresAt.Unix()
+		}
+	}
+
 	c.JSON(http.StatusOK, BillingSubscriptionResponse{
 		Object:                "billing_subscription",
 		BillingPeriod:         "monthly",
 		CurrentPeriodStart:    periodStart.Unix(),
 		CurrentPeriodEnd:      periodEnd.Unix(),
-		Plan:                  "ChatGPT Pro",
-		AccountName:           "ChatGPT Pro",
-		SoftLimitUSD:          100,
-		HardLimitUSD:          100,
-		SystemHardLimitUSD:    100,
-		SoftLimit:             100,
-		HardLimit:             100,
-		SystemHardLimit:       100,
-		HasPaymentMethod:      true,
+		Plan:                  plan,
+		AccountName:           accountName,
+		SoftLimitUSD:          limitUSD,
+		HardLimitUSD:          limitUSD,
+		SystemHardLimitUSD:    limitUSD,
+		SoftLimit:             limitUSD,
+		HardLimit:             limitUSD,
+		SystemHardLimit:       limitUSD,
+		HasPaymentMethod:      hasActive,
 		AccessUntil:           accessUntil,
-		HasActiveSubscription: true,
+		HasActiveSubscription: hasActive,
 	})
 }

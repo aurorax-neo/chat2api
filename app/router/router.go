@@ -2,23 +2,24 @@ package router
 
 import (
 	"chat2api/app/conf"
-	"chat2api/app/error_code"
 	"chat2api/app/middleware"
-	"chat2api/app/result"
 	"chat2api/app/service"
+	"chat2api/app/webui"
 	"chat2api/pkg/logx"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
-// routerRuntime 统一承载 API 路由模块初始化后的运行态变量。
-// 这样做是为了避免模块级初始化变量散落，保持各模块初始化风格一致。
 type routerRuntime struct {
+	mu     sync.Mutex
 	Engine *gin.Engine
 	Server *http.Server
 }
@@ -32,26 +33,22 @@ func Init(ctx context.Context) func(ctx context.Context) {
 	appConf := conf.GetApp()
 
 	runtime.Server = &http.Server{
-		Addr:    fmt.Sprintf("%v:%v", appConf.Bind, appConf.Port),
-		Handler: runtime.Engine,
+		Addr:              fmt.Sprintf("%v:%v", appConf.Bind, appConf.Port),
+		Handler:           runtime.Engine,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
-		// 启动日志只记录绑定地址，不输出敏感配置，便于运维快速确认监听端口。
 		logx.WithContext(ctx).Infof("httpServer started on http://%v:%v", appConf.Bind, appConf.Port)
-		// ListenAndServe 为阻塞调用，放入协程避免卡住主线程信号监听流程。
 		err := runtime.Server.ListenAndServe()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			// 启动失败属于不可恢复错误：继续运行会导致服务无法对外提供 API，因此直接 Fatal 退出。
 			logx.WithContext(ctx).Fatalf("httpServer start error: %v", err)
 		}
 	}()
 
 	return func(ctx context.Context) {
-		// 优雅停机：先停止接收新连接，再等待在途请求在超时窗口内收敛。
-		// 为什么这样做：收到 SIGTERM/SIGINT 后直接退出会中断在途请求，可能导致调用方重试风暴或写入半途失败。
-		// 输入与前置条件：cleanup ctx 来自应用退出阶段；若无 deadline，这里使用默认 10 秒收敛窗口。
-		// 失败或异常行为：Shutdown 超时或返回错误会记录日志，但不会阻塞进程退出，避免卡死在清理阶段。
 		logx.WithContext(ctx).Infof("http server is shutting down...")
 		server := runtime.Server
 		if server != nil {
@@ -69,87 +66,280 @@ func Init(ctx context.Context) func(ctx context.Context) {
 	}
 }
 
+func sanitizeTrustedProxies(raw []string) []string {
+	valid := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, _, err := net.ParseCIDR(entry); err != nil {
+				logx.WithContext(context.Background()).Warnf("ignoring invalid trusted_proxies CIDR %q: %v", entry, err)
+				continue
+			}
+		} else if net.ParseIP(entry) == nil {
+			logx.WithContext(context.Background()).Warnf("ignoring invalid trusted_proxies IP %q", entry)
+			continue
+		}
+		valid = append(valid, entry)
+	}
+	return valid
+}
+
 func NewEngine() *gin.Engine {
-	// 强制使用 release 模式，避免 Gin 调试日志在生产/测试环境造成额外噪音和信息泄露风险。
 	gin.SetMode(gin.ReleaseMode)
-	// 采用 gin.New() 而非 gin.Default()，显式控制中间件装配，防止默认 Recovery/Logger 与项目日志规范冲突。
 	engine := gin.New()
-
-	// NoRoute 统一返回业务错误码，保证前端和调用方在“路径不存在”场景下拿到稳定的结构化响应。
-	engine.NoRoute(func(ctx *gin.Context) {
-		result.New(ctx).Error(error_code.NotFound)
-	})
-
-	// NoMethod 统一处理“路径存在但 HTTP 方法不支持”，避免返回框架默认文案导致客户端分支判断复杂。
-	engine.NoMethod(func(ctx *gin.Context) {
-		result.New(ctx).Error(error_code.MethodNotAllowed)
-	})
-
-	// 统一接入项目日志中间件，确保请求链路日志字段（trace/tag 等）与全局日志规范一致。
+	if trusted := sanitizeTrustedProxies(conf.GetApp().EffectiveTrustedProxies()); len(trusted) > 0 {
+		_ = engine.SetTrustedProxies(trusted)
+	} else {
+		_ = engine.SetTrustedProxies(nil)
+	}
+	engine.Use(middleware.Recovery())
 	engine.Use(middleware.Logger())
+	engine.Use(middleware.V1Cors)
 
-	// Register routes
-	engine.GET("/", Index)
+	engine.NoRoute(func(c *gin.Context) {
+		service.RespError(c, http.StatusNotFound, "route not found")
+	})
+	engine.NoMethod(func(c *gin.Context) {
+		service.RespError(c, http.StatusMethodNotAllowed, "method not allowed")
+	})
+
+	// 公共健康检查与基础端点
+	engine.GET("/health", service.Health)
+	engine.HEAD("/health", service.Health)
+	engine.GET("/ping", Ping)
+	engine.GET("/setup/status", service.SetupStatus)
 	engine.GET("/favicon.ico", Favicon)
 	engine.GET("/favicon.png", Favicon)
-	engine.GET("/ping", Ping)
-	engine.GET("/admin", service.AdminConfigPage)
-	adminRouter := engine.Group("/admin/api")
-	adminRouter.Use(middleware.V1Cors)
-	adminRouter.Use(middleware.AdminAuth)
-	adminRouter.OPTIONS("/config", nil)
-	adminRouter.GET("/config", service.GetAdminConfig)
-	adminRouter.PUT("/config", service.SaveAdminConfig)
-	apiRouter := engine.Group("/api")
-	apiRouter.Use(middleware.V1Cors)
-	apiRouter.OPTIONS("/usage/token", nil)
-	apiRouter.GET("/usage/token", service.TokenUsage)
-	apiRouter.OPTIONS("/usage/token/", nil)
-	apiRouter.GET("/usage/token/", service.TokenUsage)
+
+	// ─── sub2api 对齐管理 API (/api/v1/*) ─────────────────────────────────────
+	apiV1 := engine.Group("/api/v1")
+	apiV1.Use(middleware.APIBodyLimit())
+	{
+		apiV1.GET("/settings/public", service.GetPublicSettings)
+
+		// 认证路由（邮箱+密码 / JWT + Refresh Token，不含 API Key 登录）
+		authG := apiV1.Group("/auth")
+		{
+			authG.POST("/register", middleware.AuthRateLimit("register", 5, time.Minute), service.V1AuthRegister)
+			authG.POST("/login", middleware.AuthRateLimit("login", 20, time.Minute), service.V1AuthLogin)
+			authG.POST("/refresh", middleware.AuthRateLimit("refresh", 25, time.Minute), service.V1AuthRefresh)
+			authG.POST("/logout", service.V1AuthLogout)
+			authG.POST("/send-verify-code", middleware.AuthRateLimit("send-verify-code", 5, time.Minute), service.V1AuthSendVerifyCode)
+			authG.POST("/validate-promo-code", middleware.AuthRateLimit("validate-promo", 10, time.Minute), service.V1AuthValidatePromoCode)
+			authG.POST("/validate-invitation-code", middleware.AuthRateLimit("validate-invite", 10, time.Minute), service.V1AuthValidateInvitationCode)
+			authG.POST("/forgot-password", middleware.AuthRateLimit("forgot-password", 5, time.Minute), service.V1AuthForgotPassword)
+			authG.POST("/reset-password", middleware.AuthRateLimit("reset-password", 10, time.Minute), service.V1AuthResetPassword)
+			authG.GET("/me", middleware.JWTAuth, service.V1AuthMe)
+		}
+
+		// 普通登录用户自助 API
+		authed := apiV1.Group("")
+		authed.Use(middleware.JWTAuth)
+		{
+			authed.GET("/user/profile", service.V1UserGetProfile)
+			authed.PUT("/user/profile", service.V1UserUpdateProfile)
+			authed.PUT("/user/password", service.V1UserChangePassword)
+
+			authed.GET("/keys", service.V1UserListKeys)
+			authed.GET("/keys/:id", service.V1UserGetKey)
+			authed.POST("/keys", service.V1UserCreateKey)
+			authed.PUT("/keys/:id", service.V1UserUpdateKey)
+			authed.DELETE("/keys/:id", service.V1UserDeleteKey)
+
+			authed.GET("/groups/available", service.V1UserAvailableGroups)
+
+			authed.GET("/usage", service.V1UserUsageList)
+			authed.GET("/usage/stats", service.V1UserUsageStats)
+			authed.GET("/usage/dashboard/stats", service.V1UserDashboardStats)
+			authed.GET("/usage/dashboard/trend", service.V1UserDashboardTrend)
+			authed.GET("/usage/dashboard/models", service.V1UserDashboardModels)
+
+			authed.GET("/subscriptions", service.V1UserSubscriptions)
+			authed.GET("/subscriptions/active", service.V1UserActiveSubscriptions)
+			authed.GET("/subscriptions/summary", service.V1UserSubscriptionSummary)
+
+			authed.POST("/redeem", service.V1UserRedeem)
+			authed.GET("/redeem/history", service.V1UserRedeemHistory)
+		}
+
+		// 管理员控制台 API (/api/v1/admin/*)
+		adm := apiV1.Group("/admin")
+		adm.Use(middleware.AdminAuth)
+		adm.Use(middleware.AdminAudit)
+		{
+			// Dashboard
+			adm.GET("/dashboard/stats", service.V1AdminDashboardStats)
+			adm.GET("/dashboard/realtime", service.V1AdminDashboardRealtime)
+			adm.GET("/dashboard/trend", service.V1AdminDashboardTrend)
+			adm.GET("/dashboard/models", service.V1AdminDashboardModels)
+			adm.GET("/dashboard/groups", service.V1AdminDashboardGroups)
+			adm.GET("/dashboard/health", service.V1AdminDashboardHealth)
+
+			// Users
+			adm.GET("/users", service.V1AdminListUsers)
+			adm.POST("/users", service.V1AdminCreateUser)
+			adm.POST("/users/batch-disable", service.V1AdminBatchDisableUsers)
+			adm.GET("/users/:id", service.V1AdminGetUser)
+			adm.PUT("/users/:id", service.V1AdminUpdateUser)
+			adm.DELETE("/users/:id", service.V1AdminDeleteUser)
+			adm.POST("/users/:id/balance", service.V1AdminAdjustUserBalance)
+			adm.GET("/users/:id/api-keys", service.V1AdminGetUserAPIKeys)
+			adm.GET("/users/:id/usage", service.V1AdminGetUserUsage)
+			adm.GET("/users/:id/subscriptions", service.V1AdminGetUserSubscriptions)
+
+			// Groups
+			adm.GET("/groups", service.V1AdminListGroups)
+			adm.GET("/groups/all", service.V1AdminListAllGroups)
+			adm.POST("/groups", service.V1AdminCreateGroup)
+			adm.PUT("/groups/sort-order", service.V1AdminUpdateGroupSortOrder)
+			adm.GET("/groups/:id", service.V1AdminGetGroup)
+			adm.PUT("/groups/:id", service.V1AdminUpdateGroup)
+			adm.DELETE("/groups/:id", service.V1AdminDeleteGroup)
+			adm.GET("/groups/:id/stats", service.V1AdminGroupStats)
+			adm.GET("/groups/:id/api-keys", service.V1AdminGroupAPIKeys)
+
+			// Accounts
+			adm.GET("/accounts", service.V1AdminListAccounts)
+			adm.POST("/accounts", service.V1AdminCreateAccount)
+			adm.POST("/accounts/import", service.V1AdminImportAccounts)
+			adm.POST("/accounts/batch-delete", service.V1AdminBatchDeleteAccounts)
+			adm.POST("/accounts/batch-update", service.V1AdminBatchUpdateAccounts)
+			adm.GET("/accounts/:id", service.V1AdminGetAccount)
+			adm.PUT("/accounts/:id", service.V1AdminUpdateAccount)
+			adm.DELETE("/accounts/:id", service.V1AdminDeleteAccount)
+			adm.POST("/accounts/:id/test", service.V1AdminTestAccount)
+			adm.POST("/accounts/:id/refresh", service.V1AdminRefreshAccount)
+			adm.POST("/accounts/:id/clear-error", service.V1AdminClearAccountError)
+			adm.POST("/accounts/:id/clear-rate-limit", service.V1AdminClearAccountRateLimit)
+			adm.POST("/accounts/:id/schedulable", service.V1AdminSetAccountSchedulable)
+
+			// Proxies
+			adm.GET("/proxies", service.V1AdminListProxies)
+			adm.GET("/proxies/all", service.V1AdminListAllProxies)
+			adm.POST("/proxies", service.V1AdminCreateProxy)
+			adm.POST("/proxies/batch", service.V1AdminBatchCreateProxies)
+			adm.POST("/proxies/batch-delete", service.V1AdminBatchDeleteProxies)
+			adm.GET("/proxies/:id", service.V1AdminGetProxy)
+			adm.PUT("/proxies/:id", service.V1AdminUpdateProxy)
+			adm.DELETE("/proxies/:id", service.V1AdminDeleteProxy)
+			adm.POST("/proxies/:id/test", service.V1AdminTestProxy)
+			adm.GET("/proxies/:id/accounts", service.V1AdminGetProxyAccounts)
+
+			// API Keys
+			adm.GET("/api-keys", service.V1AdminListAPIKeys)
+			adm.POST("/api-keys", service.V1AdminCreateAPIKey)
+			adm.PUT("/api-keys/:id", service.V1AdminUpdateAPIKey)
+			adm.DELETE("/api-keys/:id", service.V1AdminDeleteAPIKey)
+			adm.POST("/api-keys/:id/reset", service.V1AdminResetAPIKey)
+
+			// Subscriptions
+			adm.GET("/subscriptions", service.V1AdminListSubscriptions)
+			adm.POST("/subscriptions/assign", service.V1AdminAssignSubscription)
+			adm.POST("/subscriptions/:id/extend", service.V1AdminExtendSubscription)
+			adm.POST("/subscriptions/:id/reset-quota", service.V1AdminResetSubscriptionQuota)
+			adm.POST("/subscriptions/:id/revoke", service.V1AdminRevokeSubscription)
+			adm.POST("/subscriptions/:id/restore", service.V1AdminRestoreSubscription)
+
+			// Redeem & Promo Codes
+			adm.GET("/redeem-codes", service.V1AdminListRedeemCodes)
+			adm.GET("/redeem-codes/stats", service.V1AdminRedeemCodeStats)
+			adm.POST("/redeem-codes/generate", service.V1AdminGenerateRedeemCodes)
+			adm.GET("/redeem-codes/export", service.V1AdminExportRedeemCodes)
+			adm.POST("/redeem-codes/batch-delete", service.V1AdminBatchDeleteRedeemCodes)
+			adm.POST("/redeem-codes/:id/expire", service.V1AdminExpireRedeemCode)
+			adm.DELETE("/redeem-codes/:id", service.V1AdminDeleteRedeemCode)
+
+			adm.GET("/promo-codes", service.V1AdminListPromoCodes)
+			adm.POST("/promo-codes", service.V1AdminCreatePromoCode)
+			adm.PUT("/promo-codes/:id", service.V1AdminUpdatePromoCode)
+			adm.DELETE("/promo-codes/:id", service.V1AdminDeletePromoCode)
+
+			// Usage, Monitors, Moderation, Audits
+			adm.GET("/usage", service.V1AdminListUsage)
+			adm.GET("/usage/stats", service.V1AdminUsageStats)
+
+			adm.GET("/monitors", service.V1AdminListMonitors)
+			adm.POST("/monitors", service.V1AdminCreateMonitor)
+			adm.PUT("/monitors/:id", service.V1AdminUpdateMonitor)
+			adm.DELETE("/monitors/:id", service.V1AdminDeleteMonitor)
+			adm.POST("/monitors/:id/check", service.V1AdminCheckMonitor)
+
+			adm.GET("/moderation", service.V1AdminListModeration)
+			adm.POST("/moderation", service.V1AdminCreateModeration)
+			adm.PUT("/moderation/:id", service.V1AdminUpdateModeration)
+			adm.DELETE("/moderation/:id", service.V1AdminDeleteModeration)
+
+			adm.GET("/audit-logs", service.V1AdminListAuditLogs)
+
+			// Settings & Platforms
+			adm.GET("/settings", service.V1AdminGetSettings)
+			adm.PUT("/settings", service.V1AdminUpdateSettings)
+			adm.POST("/settings/test-smtp", service.V1AdminTestSMTP)
+			adm.GET("/settings/platforms", service.V1AdminGetPlatforms)
+
+			// Platform Plugins & CPA Plugin Store
+			adm.GET("/plugins", service.V1AdminListPlugins)
+			adm.POST("/plugins/install/upload", service.V1AdminInstallPluginUpload)
+			adm.POST("/plugins/install/url", service.V1AdminInstallPluginURL)
+			adm.POST("/plugins/install/remote", service.V1AdminInstallPluginRemote)
+			adm.POST("/plugins/:id/enable", service.V1AdminEnablePlugin)
+			adm.POST("/plugins/:id/disable", service.V1AdminDisablePlugin)
+			adm.POST("/plugins/:id/reload", service.V1AdminReloadPlugin)
+			adm.PUT("/plugins/:id/config", service.V1AdminUpdatePluginConfig)
+			adm.GET("/plugins/:id/logs", service.V1AdminGetPluginLogs)
+			adm.DELETE("/plugins/:id", service.V1AdminUninstallPlugin)
+
+			adm.GET("/plugin-store", service.V1AdminListPluginStore)
+			adm.POST("/plugin-store/:id/install", service.V1AdminInstallStorePlugin)
+		}
+	}
+
+	// 兼容旧版免鉴权 token 用量查询
+	engine.GET("/api/usage/token", service.TokenUsage)
+	engine.GET("/api/usage/token/", service.TokenUsage)
+
+	// ─── AI 网关 (/v1/*) ─────────────────────────────────────────────────────
 	v1Router := engine.Group("/v1")
-	v1Router.Use(middleware.V1Cors)
+	v1Router.Use(middleware.MaxBodyBytes(32 << 20))
 	v1Router.Use(middleware.V1Auth)
-	v1Router.GET("/accTokens", service.AccTokens)
-	v1Router.OPTIONS("/usage", nil)
-	v1Router.GET("/usage", service.Usage)
-	v1Router.OPTIONS("/dashboard/billing/usage", nil)
-	v1Router.GET("/dashboard/billing/usage", service.Usage)
-	v1Router.OPTIONS("/dashboard/billing/subscription", nil)
-	v1Router.GET("/dashboard/billing/subscription", service.BillingSubscription)
-	v1Router.OPTIONS("/images/generations", nil)
-	v1Router.POST("/images/generations", service.ImagesGenerations)
-	v1Router.OPTIONS("/images/edits", nil)
-	v1Router.POST("/images/edits", service.ImagesEdits)
-	v1Router.OPTIONS("/models", nil)
-	v1Router.GET("/models", service.Models)
-	v1Router.OPTIONS("/chat/completions", nil)
-	v1Router.POST("/chat/completions", service.Completions)
-	v1Router.OPTIONS("/responses", nil)
-	v1Router.POST("/responses", service.Responses)
+	{
+		v1Router.GET("/accTokens", service.AccTokens)
+		v1Router.GET("/usage", service.Usage)
+		v1Router.GET("/dashboard/billing/usage", service.Usage)
+		v1Router.GET("/dashboard/billing/subscription", service.BillingSubscription)
+		v1Router.POST("/images/generations", service.ImagesGenerations)
+		v1Router.POST("/images/edits", service.ImagesEdits)
+		v1Router.GET("/models", service.Models)
+		v1Router.GET("/models/catalog", service.ModelsCodexCatalog)
+		v1Router.POST("/chat/completions", service.Completions)
+		v1Router.POST("/responses", service.Responses)
+	}
+
+	// 挂载嵌入式 Vue 3 前端 SPA（同时保持 /api/* 与 /v1/* 的 JSON 404）
+	webui.RegisterSPA(engine)
 
 	return engine
 }
 
-// HandlerGinEngine gin http handler
 func HandlerGinEngine(w http.ResponseWriter, r *http.Request) {
+	runtime.mu.Lock()
 	if runtime.Engine == nil {
 		runtime.Engine = NewEngine()
 	}
-	runtime.Engine.ServeHTTP(w, r)
+	eng := runtime.Engine
+	runtime.mu.Unlock()
+	eng.ServeHTTP(w, r)
 }
 
-// Ping 测试接口
 func Ping(c *gin.Context) {
-	c.JSON(200, gin.H{
+	c.JSON(http.StatusOK, gin.H{
 		"message": "pong",
 	})
 }
 
 func Favicon(c *gin.Context) {
 	c.Status(http.StatusNoContent)
-}
-
-// Index 首页
-func Index(c *gin.Context) {
-	c.String(http.StatusOK, "hello, this is chat2api.")
 }
