@@ -134,7 +134,7 @@ docker build -t chat2api:latest .
   - 自动跳过只读 SQLite 初始化，**关闭 `/api/v1/*` 管理接口（返回 `503`）且不挂载 Vue 登录后台**，避免暴露报错登录页与攻击面。
   - `/v1/*` 采用 **Fail-Closed + 常量时间比对**：未配置 `AUTH_TOKENS` 时默认拒绝全部 `/v1/*` 请求（`401`）；`ALLOW_DIRECT_JWT` 默认关闭，防止外人拿自己的 ChatGPT JWT 蹭用你的 Vercel 节点。
   - 默认下发 `X-Robots-Tag: noindex, nofollow`、`/robots.txt`（`Disallow: /`）及安全响应头；设置 `VERCEL_HIDE_INDEX=true` 可将根路径 `/` 也隐藏为 `404`。
-- **开启 Fluid Compute 长流式支持**：[vercel.json](vercel.json) 已启用 `"fluid": true` 与 `maxDuration: 300`，适配长推理 SSE 流式响应。
+- **开启 Fluid Compute 长流式支持**：[vercel.json](vercel.json) 已启用 `"fluid": true`，适配长推理 SSE 流式响应（Hobby/Pro 默认支持 300s，可在 Vercel 控制台 `Settings → Functions` 按套餐上限调整）。
 - **在 Vercel 项目 Settings → Environment Variables 中配置**：
   - `AUTH_TOKENS`（**必填**）：客户端调用 `/v1/*` 所需的私有密钥，多个可用逗号分隔，例如 `sk-your-long-random-secret`。
   - `CHATGPT_ACCOUNTS_JSON` 或 `CHATGPT_ACCOUNTS_JSON_B64`（推荐）：直接填入 `chatgpt.com/api/auth/session` JSON（单条、数组或 NDJSON，支持 `accessToken` / `sessionToken` / `refreshToken` / `account` / `statsigContext` / `proxy` / `puid`），或先压缩成单行 Base64 避免环境变量转义问题：

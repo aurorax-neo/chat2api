@@ -8,11 +8,54 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
 )
+
+const vercelPathQueryKey = "__vercel_path"
+
+// NormalizeVercelRequest 兼容 Vercel rewrites 将请求转发到 /api/index?__vercel_path=/... 的路径改写，
+// 同时剥离内部查询参数，保留客户端原始查询参数与直接路径透传行为。
+func NormalizeVercelRequest(r *http.Request) {
+	if r == nil || r.URL == nil {
+		return
+	}
+	isEntryPath := r.URL.Path == "/api/index" || r.URL.Path == "/api/index.go"
+	rawQuery := r.URL.RawQuery
+	hasInternalParam := strings.Contains(rawQuery, vercelPathQueryKey+"=")
+
+	if isEntryPath {
+		target := "/"
+		if hasInternalParam {
+			q := r.URL.Query()
+			if vals := q[vercelPathQueryKey]; len(vals) > 0 {
+				if rawTarget := strings.TrimSpace(vals[len(vals)-1]); rawTarget != "" {
+					target = path.Clean("/" + strings.TrimPrefix(rawTarget, "/"))
+				}
+			}
+			q.Del(vercelPathQueryKey)
+			r.URL.RawQuery = q.Encode()
+		}
+		r.URL.Path = target
+		r.URL.RawPath = ""
+		if r.RequestURI != "" {
+			r.RequestURI = r.URL.RequestURI()
+		}
+		return
+	}
+
+	if hasInternalParam {
+		q := r.URL.Query()
+		q.Del(vercelPathQueryKey)
+		r.URL.RawQuery = q.Encode()
+		if r.RequestURI != "" {
+			r.RequestURI = r.URL.RequestURI()
+		}
+	}
+}
 
 var (
 	serverlessMu     sync.Mutex

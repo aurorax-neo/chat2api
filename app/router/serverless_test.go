@@ -168,3 +168,56 @@ func TestServerlessIndexHTMLJSONAndStealthMode(t *testing.T) {
 		t.Fatalf("expected 404 when VERCEL_HIDE_INDEX=true, got %d body=%s", wStealth.Code, wStealth.Body.String())
 	}
 }
+
+func TestNormalizeVercelRequest(t *testing.T) {
+	cases := []struct {
+		name      string
+		rawURL    string
+		wantPath  string
+		wantQuery string
+	}{
+		{
+			name:      "rewritten health path",
+			rawURL:    "/api/index?__vercel_path=/health",
+			wantPath:  "/health",
+			wantQuery: "",
+		},
+		{
+			name:      "rewritten v1 path preserves user query params",
+			rawURL:    "/api/index.go?__vercel_path=/v1/models&limit=10&foo=bar",
+			wantPath:  "/v1/models",
+			wantQuery: "foo=bar&limit=10",
+		},
+		{
+			name:      "rewritten root path",
+			rawURL:    "/api/index?__vercel_path=/",
+			wantPath:  "/",
+			wantQuery: "",
+		},
+		{
+			name:      "direct path passthrough strips internal param only",
+			rawURL:    "/v1/responses?__vercel_path=/health&stream=true",
+			wantPath:  "/v1/responses",
+			wantQuery: "stream=true",
+		},
+		{
+			name:      "direct api index without param falls back to root",
+			rawURL:    "/api/index",
+			wantPath:  "/",
+			wantQuery: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.rawURL, nil)
+			NormalizeVercelRequest(req)
+			if req.URL.Path != tc.wantPath {
+				t.Fatalf("path: want %q, got %q", tc.wantPath, req.URL.Path)
+			}
+			if req.URL.RawQuery != tc.wantQuery {
+				t.Fatalf("rawQuery: want %q, got %q", tc.wantQuery, req.URL.RawQuery)
+			}
+		})
+	}
+}
