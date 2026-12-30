@@ -2,11 +2,11 @@ package service
 
 import (
 	"chat2api/app/auth"
+	"chat2api/app/common"
 	"chat2api/app/middleware"
 	"chat2api/app/store"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -15,12 +15,7 @@ import (
 )
 
 func appVersion() string {
-	if raw, err := os.ReadFile("version.txt"); err == nil {
-		if v := strings.TrimSpace(string(raw)); v != "" {
-			return v
-		}
-	}
-	return "v1.1.0"
+	return common.AppVersion()
 }
 
 // Health 健康检查（对齐 sub2api /health）。

@@ -432,6 +432,9 @@ func (s *Store) openDB() error {
 	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
+		if os.IsPermission(err) {
+			return fmt.Errorf("create data dir %s: %w (hint: in Docker non-root mode run 'chown -R 10001:10001' on mounted conf/ and logs/ directories)", dir, err)
+		}
 		return err
 	}
 	dsn := s.path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(0)"
@@ -442,6 +445,9 @@ func (s *Store) openDB() error {
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schemaDDL); err != nil {
 		_ = db.Close()
+		if strings.Contains(strings.ToLower(err.Error()), "readonly") || strings.Contains(strings.ToLower(err.Error()), "unable to open database") {
+			return fmt.Errorf("init sqlite schema (%s): %w (hint: ensure directory %s is writable by the process user; in Docker run 'chown -R 10001:10001' on mounted conf/ and logs/)", s.path, err, dir)
+		}
 		return fmt.Errorf("init sqlite schema: %w", err)
 	}
 	s.db = db

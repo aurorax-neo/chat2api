@@ -79,6 +79,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           file: Dockerfile
+          build-args: |
+            GOPROXY=https://proxy.golang.org,direct
           tags: |
             ${{ steps.get_docker_image_repo.outputs.repo }}:latest
             ${{ steps.get_docker_image_repo.outputs.repo }}:${{ steps.get_docker_image_tag.outputs.tag }}

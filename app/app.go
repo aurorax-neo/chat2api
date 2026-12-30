@@ -1,6 +1,7 @@
 package app
 
 import (
+	"chat2api/app/common"
 	"chat2api/app/conf"
 	"chat2api/app/env"
 	_ "chat2api/app/platform/chatgpt"
@@ -13,7 +14,6 @@ import (
 	"context"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -132,12 +132,5 @@ func initManagementStore(ctx context.Context) func(context.Context) {
 }
 
 func resolveHostVersion() string {
-	for _, p := range []string{"version.txt", "/app/version.txt"} {
-		if b, err := os.ReadFile(p); err == nil {
-			if v := strings.TrimSpace(string(b)); v != "" {
-				return v
-			}
-		}
-	}
-	return "release-v1.0.8"
+	return common.AppVersion()
 }

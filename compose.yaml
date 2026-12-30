@@ -1,12 +1,23 @@
+# 首次启动前请先创建挂载目录并授予容器非 root 用户 (UID/GID 10001) 读写权限：
+#   mkdir -p .chat2api/conf .chat2api/logs
+#   cp conf/app.demo.yaml .chat2api/conf/app.prod.yaml
+#   chown -R 10001:10001 .chat2api/conf .chat2api/logs
 services:
   chat2api:
     container_name: chat2api
-    image: ghcr.io/aurorax-neo/chat2api
+    image: ghcr.io/aurorax-neo/chat2api:latest
     environment:
       - ENV=prod
+      - TZ=Asia/Shanghai
     ports:
       - "7846:3040"
     volumes:
-      - .chat2api/conf:/app/conf
-      - .chat2api/logs:/app/logs
-    restart: always
+      - ./.chat2api/conf:/app/conf
+      - ./.chat2api/logs:/app/logs
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3040/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
