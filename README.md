@@ -2,8 +2,8 @@
 
 把 ChatGPT Web 及外部插件上游统一转换为标准 OpenAI **Responses API** 与兼容 **Chat Completions API** 的多租户 AI 网关与管理平台。
 
-- **管理体系与 Codex2API Studio 控制台**：业务能力对标 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)，前端界面对标 [codex2api](https://github.com/james-6-23/codex2api) Studio 风格（8 套预设配色主题 + 明暗/跟随系统模式、全局命令面板 `⌘K` / `Ctrl+K`、1080p 宽屏与移动端自适应底部导航）。完整覆盖多用户体系、邮箱 + 密码 JWT 认证与轮换刷新令牌、账号分组（含独占与订阅制分组）、多对多上游账号池、结构化代理管理与账号绑定、API Key 精细限额/IP 黑白名单、卡密/邀请码/注册优惠码、实时看板与用量分析、渠道巡检、请求侧审核与审计日志。
-- **CPA 插件化多平台架构**：参考 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 以标准 OpenAI Responses API（`openai-response`）为中心规范格式构建双向转换层（`app/translator`）与动态插件宿主（`pkg/pluginsdk` + `app/pluginhost`）。内置开箱即用的 `chatgpt` 平台引擎，并支持在后台 **「平台插件中心（`/admin/plugins`）」** 通过上传 `.zip` 包、URL 直链、CPA 插件商店（`registry.json`）或远程 HTTP 服务即插即用接入外部平台（随仓提供官方参考插件 `plugins/openai-compat`），**无需修改或重新编译核心代码**。
+- **多租户管理体系与控制台**：内置现代多主题控制台（8 套预设配色主题 + 明暗/跟随系统模式、全局命令面板 `⌘K` / `Ctrl+K`、1080p 宽屏与移动端自适应底部导航）。完整覆盖多用户体系、邮箱 + 密码 JWT 认证与轮换刷新令牌、账号分组（含独占与订阅制分组）、多对多上游账号池、结构化代理管理与账号绑定、API Key 精细限额/IP 黑白名单、卡密/邀请码/注册优惠码、实时看板与用量分析、渠道巡检、请求侧审核与审计日志。
+- **插件化多平台架构**：以标准 OpenAI Responses API（`openai-response`）为中心规范格式构建双向转换层（`app/translator`）与动态插件宿主（`pkg/pluginsdk` + `app/pluginhost`）。内置开箱即用的 `chatgpt` 平台引擎，并支持在后台 **「平台插件中心（`/admin/plugins`）」** 通过上传 `.zip` 包、URL 直链、插件商店（`registry.json`）或远程 HTTP 服务即插即用接入外部平台（随仓提供官方参考插件 `plugins/openai-compat`），**无需修改或重新编译核心代码**。
 - **嵌入式单二进制部署**：内置 Vue 3 + TypeScript + Tailwind CSS 单页控制台，构建产物通过 Go `embed` 打入单一静态二进制，开箱即用。
 
 ---
@@ -13,7 +13,7 @@
 ### 1. AI 网关能力（`/v1/*`）
 
 - **`POST /v1/responses`（推荐标准格式）**：完整兼容 OpenAI Responses API 文本/多模态图像（PNG/JPEG/GIF/WebP）/流式/工具调用/思考摘要链路，输出 `response.created`、`response.in_progress`、`output_item.added`、`content_part.added`、`output_text.delta`、`function_call_arguments.*`、`response.reasoning_summary_*`、`response.completed` / `response.incomplete` / `response.failed` 等标准事件。
-- **`POST /v1/chat/completions`（兼容格式）**：经 CPA 风格转换器与 `openai-response` 规范层双向转换，支持普通 JSON、SSE 流式、`stream_options.include_usage`、`stop`、`metadata`、Function Calling（`tools`/`tool_choice` 及旧版 `functions`/`function_call`）与自动续写。
+- **`POST /v1/chat/completions`（兼容格式）**：经统一转换器与 `openai-response` 标准格式双向转换，支持普通 JSON、SSE 流式、`stream_options.include_usage`、`stop`、`metadata`、Function Calling（`tools`/`tool_choice` 及旧版 `functions`/`function_call`）与自动续写。
 - **`POST /v1/images/generations` & `/v1/images/edits`**：兼容 ChatGPT 生图与图片编辑链路（跨平台隔离保护，非生图插件平台明确返回不支持）。
 - **`GET /v1/models` & `GET /v1/models/catalog`**：按调用方所属分组隔离拉取并缓存上游模型列表（过滤内部/工作模式模型），并提供 Codex CLI 所需的 `model_catalog_url` 模型元数据目录。
 - **流式引用、超长上下文保护与透明会话续接**：
@@ -22,10 +22,10 @@
   - 支持基于 SQLite `conversation_affinity` 的自动会话亲和（服务重启持久化、多租户作用域隔离与账号固定）、显式 `conversation_id` / `message_id` 以及 `previous_response_id` / `prompt_cache_key` 续聊。
 - **不强制模型映射**：`model` 参数默认透传给上游（受分组模型白名单约束），未传时默认 `auto`。
 
-### 2. CPA 外部平台插件系统（`/admin/plugins`）
+### 2. 外部平台插件系统（`/admin/plugins`）
 
 - **零核心改动即插即用**：通过零外部依赖 SDK [pkg/pluginsdk](pkg/pluginsdk) 与宿主管理器 [app/pluginhost](app/pluginhost) 实现子进程隔离（本地回环握手、环境变量白名单隔离、每插件生命周期互斥锁、崩溃自动重启与实时日志查看）及远程 HTTP 插件接入。
-- **4 种安装途径**：后台「系统 → 平台插件」支持本地上传 `.zip` 插件包、从 URL 下载安装（支持 SHA-256 校验）、对接兼容 CPA 规范的 `registry.json` 插件商店一键安装，以及直接登记远程 HTTP 插件服务。
+- **4 种安装途径**：后台「系统 → 平台插件」支持本地上传 `.zip` 插件包、从 URL 下载安装（支持 SHA-256 校验）、对接标准 `registry.json` 插件商店一键安装，以及直接登记远程 HTTP 插件服务。
 - **动态配置与凭证表单**：每个插件在 `plugin.json` 声明 `config_schema` 与 `credential_schema`，后台插件配置弹窗与「上游账号」新增/编辑表单自动渲染对应字段并对敏感密钥脱敏保护。
 - **官方参考插件 `openai-compat`**：位于 [plugins/openai-compat](plugins/openai-compat)，同时支持上游 `chat_completions` 与原生 `responses` 双协议模式及账号级覆盖，可一键接入 OpenAI、DeepSeek、OpenRouter、vLLM、Ollama、LiteLLM 等任意 OpenAI 兼容上游。
 
@@ -38,9 +38,9 @@
   - 测活遇 `401` 或运行时临近过期时，自动尝试 `refresh_token`（OAuth）或 `session_token`（`/api/auth/session?refresh=true`）续期并按精确账号索引写回 SQLite 与账号池，避免同源多工作区串号。
 - **结构化代理池与 Fail-Closed 保护**：支持 `http` / `https` / `socks5` / `socks5h` 代理 CRUD、批量 URL 导入与延迟/出口 IP 测速。账号显式绑定代理后，**若该代理被停用或删除，系统采用 Fail-Closed 策略暂停调度该账号并在测活/续期时明确报错，绝不静默退化为宿主机真实 IP 直连**。
 
-### 4. 多用户、认证、计费与安全加固（对标 Sub2API）
+### 4. 多用户、认证、计费与安全加固
 
-- **纯邮箱 + 密码 JWT 认证体系**：完全对齐 Sub2API，**控制台严禁使用 `sk-...` API Key 登录**；HS256 JWT（含 `token_version` 实时校验）+ 轮换 Refresh Token、公开认证接口 IP 限流、验证码原子冷却与防爆破核销。
+- **纯邮箱 + 密码 JWT 认证体系**：**控制台严禁使用 `sk-...` API Key 登录**；采用 HS256 JWT（含 `token_version` 实时校验）+ 轮换 Refresh Token、公开认证接口 IP 限流、验证码原子冷却与防爆破核销。
 - **灵活注册准入控制**：后台独立开关开放注册（默认关闭）、SMTP 邮箱验证码、强制邀请码、注册优惠码、邮箱后缀白名单、自助找回密码门控与 Cloudflare Turnstile 人机校验。
 - **原子账务与多维限额**：分组支持 `standard`（按余额 × 分组费率倍率计费）与 `subscription`（分组订阅制日/周/月 USD 限额）、独占分组隔离、RPM 限流与模型白名单；API Key 支持美元/Token 总额度、有效期、5h/24h/7d 滑动窗口限额（含在途并发预占）与 IP/CIDR 黑白名单。
 - **纵深安全防护**：共享 [pkg/netguard](pkg/netguard) 统一拦截云元数据、私网/回环、NAT64/6to4/Teredo 等 SSRF 目标与跨站重定向（同时允许管理员显式配置的本地/容器代理网关）；Turnstile / Sentinel SO VM 具备实例级步数与递归深度上限；请求体超限精确返回 `413`；支持可信反代 `TRUSTED_PROXIES` 校验。
@@ -183,7 +183,7 @@ docker build -t chat2api:latest .
 - **认证页面**：`/login`、`/register`、`/forgot-password`、`/reset-password`
 - **通用页面**：`/theme`（8 套 Studio 主题外观工坊）、`/profile`（个人设置与改密）
 - **用户端**：`/dashboard`（个人仪表盘）、`/keys`（API Keys & 接入示例）、`/usage`（用量记录）、`/subscriptions`（我的订阅）、`/redeem`（卡密兑换）
-- **管理端**：`/admin/dashboard`（全局看板）、`/admin/users`（用户管理）、`/admin/groups`（账号分组）、`/admin/accounts`（上游账号 & Session JSON 导入）、`/admin/proxies`（代理管理与测速）、`/admin/api-keys`（全站 API Keys 管理与配额编辑）、`/admin/subscriptions`（分组订阅）、`/admin/redeem`（兑换码与优惠码）、`/admin/usage`（全站用量）、`/admin/ops`（巡检/内容审核/审计日志）、`/admin/plugins`（CPA 平台插件中心与商店）、`/admin/settings`（站点/注册安全/配额单价/SMTP/平台概览）
+- **管理端**：`/admin/dashboard`（全局看板）、`/admin/users`（用户管理）、`/admin/groups`（账号分组）、`/admin/accounts`（上游账号 & Session JSON 导入）、`/admin/proxies`（代理管理与测速）、`/admin/api-keys`（全站 API Keys 管理与配额编辑）、`/admin/subscriptions`（分组订阅）、`/admin/redeem`（兑换码与优惠码）、`/admin/usage`（全站用量）、`/admin/ops`（巡检/内容审核/审计日志）、`/admin/plugins`（平台插件中心与商店）、`/admin/settings`（站点/注册安全/配额单价/SMTP/平台概览）
 
 前端开发与校验命令：
 
@@ -288,7 +288,7 @@ experimental_bearer_token = "sk-your-api-key"
 
 ---
 
-## 多平台插件开发指南（CPA 规范层）
+## 多平台插件开发指南
 
 核心接口位于 [pkg/pluginsdk](pkg/pluginsdk)、[app/translator/registry.go](app/translator/registry.go) 与 [app/platform/platform.go](app/platform/platform.go)：
 
