@@ -304,39 +304,47 @@ func AuthRateLimit(bucket string, limit int, window time.Duration) gin.HandlerFu
 	}
 }
 
-// JWTAuth 校验管理与用户端 Bearer JWT（拒绝一切 sk-... API Key；实时核验 token_version 与用户状态）。
-func JWTAuth(c *gin.Context) {
+// authenticateJWT 校验管理与用户端 Bearer JWT（拒绝一切 sk-... API Key；实时核验 token_version 与用户状态），
+// 仅做身份认证并将用户写入上下文，不调用 c.Next()，以便 JWTAuth / AdminAuth 各自决定后续授权与放行。
+func authenticateJWT(c *gin.Context) (*store.User, bool) {
 	st := store.Get()
 	if st == nil {
 		apiEnvelopeError(c, http.StatusServiceUnavailable, "management store is unavailable")
-		return
+		return nil, false
 	}
 	tok := bearerToken(c)
 	if tok == "" || strings.HasPrefix(tok, "sk-") {
 		apiEnvelopeError(c, http.StatusUnauthorized, "authentication required")
-		return
+		return nil, false
 	}
 	claims, err := auth.ParseAccessToken(st.GetJWTSecret(), tok)
 	if err != nil {
 		apiEnvelopeError(c, http.StatusUnauthorized, "invalid or expired token")
-		return
+		return nil, false
 	}
 	user := st.GetUser(claims.Sub)
 	if user == nil || user.Status != store.StatusActive || user.TokenVersion != claims.Ver {
 		apiEnvelopeError(c, http.StatusUnauthorized, "session invalidated, please log in again")
-		return
+		return nil, false
 	}
 	c.Set(ctxStoreUserKey, user)
+	return user, true
+}
+
+// JWTAuth 校验管理与用户端 Bearer JWT（拒绝一切 sk-... API Key；实时核验 token_version 与用户状态）。
+func JWTAuth(c *gin.Context) {
+	if _, ok := authenticateJWT(c); !ok {
+		return
+	}
 	c.Next()
 }
 
-// AdminAuth 校验管理员 JWT 权限。
+// AdminAuth 校验管理员 JWT 权限（在执行任何下游 /api/v1/admin/* 处理器前拦截非管理员）。
 func AdminAuth(c *gin.Context) {
-	JWTAuth(c)
-	if c.IsAborted() {
+	user, ok := authenticateJWT(c)
+	if !ok {
 		return
 	}
-	user := StoreUserFromContext(c)
 	if user == nil || user.Role != store.RoleAdmin {
 		apiEnvelopeError(c, http.StatusForbidden, "admin permission required")
 		return

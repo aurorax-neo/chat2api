@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const DefaultAppVersion = "release-v2.0.0"
+const DefaultAppVersion = "release-v2.0.1"
 
 // AppVersion 返回当前宿主版本（优先读取工作目录或容器内 /app/version.txt，缺失时回退 DefaultAppVersion）。
 func AppVersion() string {
